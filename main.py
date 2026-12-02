@@ -2,21 +2,30 @@ import asyncio
 import math
 import os
 import random
+import re
 import sqlite3
 import time
+import traceback
 
 import discord
-from discord.ext import commands
+from discord.ext import commands, tasks
 
+# ====================== config ======================
 PREFIX = ","
-CURRENCY = "sob"                                  # name shown in messages
-DB_PATH = os.getenv("DB_PATH", "currency.db")     # point at a Railway volume to keep data
+OWNER_ID = 402746365089677322                    # Discord user ID of the bot owner
+DB_PATH = os.getenv("DB_PATH", "currency.db")    # point at a Railway volume to keep data
+DEFAULT_CURRENCY = "sob"
+PER_PAGE = 10
+VIEW_TIMEOUT = 120
+AUTO_REPLIES = {"envy": "envy is a rundi"}       # trigger word -> reply
+AUTO_REPLY_COOLDOWN = 4                          # seconds, per channel
+START_TIME = time.time()
+
 STATS_COLOR = discord.Color.from_str("#4E6A7B")
 BOARD_COLOR = discord.Color.from_str("#5865F2")
 MATCH_COLOR = discord.Color.from_str("#5865F2")
-PER_PAGE = 10
-OWNER_ID = 402746365089677322   # Discord user ID of the bot owner
-VIEW_TIMEOUT = 120
+RATE_COLOR = discord.Color.from_str("#5A1FE0")
+OK_COLOR = discord.Color.from_str("#2ECC71")
 
 TAGLINES = [
     "Different paths, same destination.",
@@ -26,15 +35,34 @@ TAGLINES = [
     "A dangerous kind of chemistry.",
 ]
 
+
+def _int_env(name):
+    try:
+        return int(os.getenv(name, "").strip())
+    except ValueError:
+        return 0
+
+
+ANNOUNCE_CHANNEL_ID = _int_env("ANNOUNCE_CHANNEL_ID")   # optional: survives redeploys
+
+# ====================== bot (kept light) ======================
 intents = discord.Intents.default()
 intents.message_content = True   # enable "Message Content Intent" in the dev portal
 intents.members = True           # enable "Server Members Intent" in the dev portal
-bot = commands.Bot(command_prefix=PREFIX, intents=intents, help_command=None)
+bot = commands.Bot(
+    command_prefix=PREFIX,
+    intents=intents,
+    help_command=None,
+    case_insensitive=True,
+    max_messages=None,           # no message cache = less memory
+    allowed_mentions=discord.AllowedMentions(everyone=False, roles=False, users=True),
+)
+
 
 def is_bot_owner():
-    """Check: only the bot owner (OWNER_ID) may run the command."""
+    """Only the bot owner (OWNER_ID) may run the command."""
 
-    async def predicate(ctx: commands.Context) -> bool:
+    async def predicate(ctx):
         if ctx.author.id != OWNER_ID:
             raise commands.NotOwner("Owner only.")
         return True
@@ -42,64 +70,133 @@ def is_bot_owner():
     return commands.check(predicate)
 
 
-# ---------- database ----------
+def can_mark():
+    """Owner, Administrator or Manage Roles may set up marking."""
+
+    async def predicate(ctx):
+        perms = ctx.author.guild_permissions
+        if ctx.author.id == OWNER_ID or perms.administrator or perms.manage_roles:
+            return True
+        raise commands.MissingPermissions(["manage_roles"])
+
+    return commands.check(predicate)
+
+
+# one command per user every 2 seconds (the owner is exempt) so spam can't overload the bot
+global_cd = commands.CooldownMapping.from_cooldown(1, 2.0, commands.BucketType.user)
+
+
+@bot.check
+async def global_cooldown(ctx):
+    if ctx.author.id == OWNER_ID:
+        return True
+    bucket = global_cd.get_bucket(ctx.message)
+    retry = bucket.update_rate_limit()
+    if retry:
+        raise commands.CommandOnCooldown(bucket, retry, commands.BucketType.user)
+    return True
+
+
+# >>> LOGIC START (database + pure helpers)
+SCHEMA = """
+CREATE TABLE IF NOT EXISTS currencies (
+    guild_id INTEGER, name TEXT, emoji TEXT, PRIMARY KEY (guild_id, name));
+CREATE TABLE IF NOT EXISTS wallets (
+    guild_id INTEGER, currency TEXT, user_id INTEGER,
+    amount INTEGER NOT NULL DEFAULT 0, PRIMARY KEY (guild_id, currency, user_id));
+CREATE TABLE IF NOT EXISTS earn_log (
+    guild_id INTEGER, currency TEXT, user_id INTEGER, amount INTEGER NOT NULL, ts INTEGER NOT NULL);
+CREATE INDEX IF NOT EXISTS idx_earn ON earn_log (guild_id, currency, ts);
+CREATE TABLE IF NOT EXISTS reacted (
+    guild_id INTEGER, message_id INTEGER, user_id INTEGER, currency TEXT,
+    author_id INTEGER, ts INTEGER, PRIMARY KEY (message_id, user_id, currency));
+CREATE TABLE IF NOT EXISTS rate_commands (
+    guild_id INTEGER, name TEXT, PRIMARY KEY (guild_id, name));
+CREATE TABLE IF NOT EXISTS aliases (
+    guild_id INTEGER, short TEXT, full TEXT, PRIMARY KEY (guild_id, short));
+CREATE TABLE IF NOT EXISTS marks (
+    guild_id INTEGER, user_id INTEGER, emoji TEXT, PRIMARY KEY (guild_id, user_id));
+CREATE TABLE IF NOT EXISTS announce (
+    guild_id INTEGER PRIMARY KEY, channel_id INTEGER);
+"""
+
 db = sqlite3.connect(DB_PATH)
-db.executescript(
-    """
-    CREATE TABLE IF NOT EXISTS settings (
-        guild_id INTEGER PRIMARY KEY,
-        emoji TEXT
-    );
-    CREATE TABLE IF NOT EXISTS balances (
-        guild_id INTEGER,
-        user_id INTEGER,
-        amount INTEGER NOT NULL DEFAULT 0,
-        PRIMARY KEY (guild_id, user_id)
-    );
-    CREATE TABLE IF NOT EXISTS reactions (
-        guild_id INTEGER,
-        message_id INTEGER,
-        user_id INTEGER,
-        author_id INTEGER,
-        PRIMARY KEY (message_id, user_id)
-    );
-    CREATE TABLE IF NOT EXISTS sob_log (
-        guild_id INTEGER,
-        user_id INTEGER,
-        amount INTEGER NOT NULL,
-        ts INTEGER NOT NULL
-    );
-    CREATE INDEX IF NOT EXISTS idx_sob_log ON sob_log (guild_id, ts);
-    """
-)
+db.execute("PRAGMA journal_mode=WAL")
+db.execute("PRAGMA synchronous=NORMAL")
+db.executescript(SCHEMA)
 db.commit()
 
 
-def get_emoji(guild_id):
-    row = db.execute("SELECT emoji FROM settings WHERE guild_id=?", (guild_id,)).fetchone()
-    return row[0] if row else None
+def migrate_old():
+    """Copy data from the first version's tables (balances / settings / reactions), once."""
+    try:
+        have = {r[0] for r in db.execute("SELECT name FROM sqlite_master WHERE type='table'")}
+        with db:
+            if "balances" in have:
+                db.execute("INSERT OR IGNORE INTO wallets SELECT guild_id, 'sob', user_id, amount FROM balances")
+                db.execute("ALTER TABLE balances RENAME TO old_balances")
+            if "settings" in have:
+                db.execute("INSERT OR IGNORE INTO currencies SELECT guild_id, 'sob', emoji FROM settings")
+                db.execute("ALTER TABLE settings RENAME TO old_settings")
+            if "reactions" in have:
+                db.execute(
+                    "INSERT OR IGNORE INTO reacted "
+                    "SELECT guild_id, message_id, user_id, 'sob', author_id, 0 FROM reactions"
+                )
+                db.execute("ALTER TABLE reactions RENAME TO old_reactions")
+    except sqlite3.Error as exc:
+        print(f"[db] migration skipped: {exc}")
 
 
-def get_balance(guild_id, user_id):
+migrate_old()
+
+
+def norm(emoji):
+    return emoji.replace("\ufe0f", "").strip()
+
+
+def get_currencies(gid):
+    """{name: emoji or None}. The default currency always exists."""
+    cur = dict(db.execute("SELECT name, emoji FROM currencies WHERE guild_id=?", (gid,)).fetchall())
+    if DEFAULT_CURRENCY not in cur:
+        with db:
+            db.execute("INSERT OR IGNORE INTO currencies VALUES (?, ?, NULL)", (gid, DEFAULT_CURRENCY))
+        cur[DEFAULT_CURRENCY] = None
+    return cur
+
+
+def currency_for_emoji(gid, emoji):
+    target = norm(emoji)
+    for name, e in get_currencies(gid).items():
+        if e and norm(e) == target:
+            return name
+    return None
+
+
+def currency_icon(gid, name):
+    emoji = get_currencies(gid).get(name)
+    if emoji:
+        return emoji
+    return "\U0001F62D" if name == DEFAULT_CURRENCY else ""
+
+
+def get_balance(gid, cur, uid):
     row = db.execute(
-        "SELECT amount FROM balances WHERE guild_id=? AND user_id=?", (guild_id, user_id)
+        "SELECT amount FROM wallets WHERE guild_id=? AND currency=? AND user_id=?", (gid, cur, uid)
     ).fetchone()
     return row[0] if row else 0
 
 
-def add_balance(guild_id, user_id, delta):
-    """Call inside `with db:` so it commits. Also logs the change for the 1d / 7d views."""
-    db.execute("INSERT OR IGNORE INTO balances VALUES (?, ?, 0)", (guild_id, user_id))
+def add_balance(gid, cur, uid, delta):
+    """Call inside `with db:`. Also logs the change for the 1d / 7d views."""
+    db.execute("INSERT OR IGNORE INTO wallets VALUES (?, ?, ?, 0)", (gid, cur, uid))
     db.execute(
-        "UPDATE balances SET amount = MAX(amount + ?, 0) WHERE guild_id=? AND user_id=?",
-        (delta, guild_id, user_id),
+        "UPDATE wallets SET amount = MAX(amount + ?, 0) WHERE guild_id=? AND currency=? AND user_id=?",
+        (delta, gid, cur, uid),
     )
-    db.execute(
-        "INSERT INTO sob_log VALUES (?, ?, ?, ?)", (guild_id, user_id, delta, int(time.time()))
-    )
+    db.execute("INSERT INTO earn_log VALUES (?, ?, ?, ?, ?)", (gid, cur, uid, delta, int(time.time())))
 
 
-# ---------- time windows (All / 1d / 7d) ----------
 PERIODS = {"all": None, "1d": 86400, "7d": 7 * 86400}
 PERIOD_LABELS = {"all": "All", "1d": "1d", "7d": "7d"}
 
@@ -109,85 +206,139 @@ def period_cutoff(period):
     return None if secs is None else int(time.time()) - secs
 
 
-def get_user_total(guild_id, user_id, period):
+def get_user_total(gid, cur, uid, period):
     if period == "all":
-        return get_balance(guild_id, user_id)
+        return get_balance(gid, cur, uid)
     row = db.execute(
-        "SELECT COALESCE(SUM(amount), 0) FROM sob_log WHERE guild_id=? AND user_id=? AND ts>=?",
-        (guild_id, user_id, period_cutoff(period)),
+        "SELECT COALESCE(SUM(amount), 0) FROM earn_log "
+        "WHERE guild_id=? AND currency=? AND user_id=? AND ts>=?",
+        (gid, cur, uid, period_cutoff(period)),
     ).fetchone()
     return max(row[0], 0)
 
 
-def get_rankings(guild_id, period):
+def get_rankings(gid, cur, period):
     """[(user_id, amount), ...] highest first."""
     if period == "all":
         return db.execute(
-            "SELECT user_id, amount FROM balances WHERE guild_id=? AND amount>0 "
+            "SELECT user_id, amount FROM wallets WHERE guild_id=? AND currency=? AND amount>0 "
             "ORDER BY amount DESC, user_id",
-            (guild_id,),
+            (gid, cur),
         ).fetchall()
     return db.execute(
-        "SELECT user_id, SUM(amount) AS s FROM sob_log WHERE guild_id=? AND ts>=? "
+        "SELECT user_id, SUM(amount) AS s FROM earn_log WHERE guild_id=? AND currency=? AND ts>=? "
         "GROUP BY user_id HAVING s>0 ORDER BY s DESC, user_id",
-        (guild_id, period_cutoff(period)),
+        (gid, cur, period_cutoff(period)),
     ).fetchall()
 
 
-# ---------- earning via reactions ----------
+def expand_alias(gid, text):
+    """',fm p' -> 'findmatch ping' using the saved aliases. None if nothing matches."""
+    rows = db.execute("SELECT short, full FROM aliases WHERE guild_id=?", (gid,)).fetchall()
+    if not rows:
+        return None
+    tokens = text.split()
+    low = [t.lower() for t in tokens]
+    best = None
+    for short, full in rows:
+        st = short.split()
+        if low[: len(st)] == st and (best is None or len(st) > len(best[0])):
+            best = (st, full)
+    if best is None:
+        return None
+    return " ".join([best[1]] + tokens[len(best[0]):])
+
+
+def make_bar(pct):
+    filled = pct // 10
+    return "\u25B0" * filled + "\u25B1" * (10 - filled)
+
+
+# >>> LOGIC END
+
+marks_cache = {
+    (g, u): e for g, u, e in db.execute("SELECT guild_id, user_id, emoji FROM marks").fetchall()
+}
+msg_authors = {}   # message_id -> (author_id, is_bot): lets reactions count without an API call
+auto_last = {}     # channel_id -> last auto-reply time
+background = set()
+
+
+def remember_author(message_id, author_id, is_bot):
+    msg_authors[message_id] = (author_id, is_bot)
+    if len(msg_authors) > 5000:
+        for key in list(msg_authors)[:1000]:
+            msg_authors.pop(key, None)
+
+
+def spawn(coro):
+    task = asyncio.create_task(coro)
+    background.add(task)
+    task.add_done_callback(background.discard)
+
+
+# ====================== reactions -> currency ======================
 @bot.event
 async def on_raw_reaction_add(payload: discord.RawReactionActionEvent):
-    if payload.guild_id is None or (payload.member and payload.member.bot):
-        return
-    emoji = get_emoji(payload.guild_id)
-    if emoji is None or str(payload.emoji) != emoji:
-        return
-
-    channel = bot.get_channel(payload.channel_id)
-    if channel is None:
-        return
     try:
-        message = await channel.fetch_message(payload.message_id)
-    except discord.HTTPException:
-        return
+        if payload.guild_id is None or (payload.member and payload.member.bot):
+            return
+        currency = currency_for_emoji(payload.guild_id, str(payload.emoji))
+        if currency is None:
+            return
 
-    author = message.author
-    if author.bot or author.id == payload.user_id:  # no bots, no self-reacting
-        return
+        info = msg_authors.get(payload.message_id)
+        if info is None:
+            try:
+                channel = bot.get_partial_messageable(payload.channel_id, guild_id=payload.guild_id)
+                msg = await channel.fetch_message(payload.message_id)
+            except discord.HTTPException as exc:
+                print(f"[reaction] can't read message {payload.message_id}: {exc} "
+                      "(bot needs View Channel + Read Message History)")
+                return
+            info = (msg.author.id, msg.author.bot)
+            remember_author(payload.message_id, *info)
 
-    with db:
-        cur = db.execute(
-            "INSERT OR IGNORE INTO reactions VALUES (?, ?, ?, ?)",
-            (payload.guild_id, payload.message_id, payload.user_id, author.id),
-        )
-        if cur.rowcount:  # only counts once per reactor per message
-            add_balance(payload.guild_id, author.id, 1)
+        author_id, author_is_bot = info
+        if author_is_bot or author_id == payload.user_id:   # no bots, no self-reacting
+            return
+
+        with db:
+            cur = db.execute(
+                "INSERT OR IGNORE INTO reacted VALUES (?, ?, ?, ?, ?, ?)",
+                (payload.guild_id, payload.message_id, payload.user_id, currency, author_id, int(time.time())),
+            )
+            if cur.rowcount:   # counts once per reactor per message
+                add_balance(payload.guild_id, currency, author_id, 1)
+    except Exception:
+        traceback.print_exc()
 
 
 @bot.event
 async def on_raw_reaction_remove(payload: discord.RawReactionActionEvent):
-    if payload.guild_id is None:
-        return
-    emoji = get_emoji(payload.guild_id)
-    if emoji is None or str(payload.emoji) != emoji:
-        return
+    try:
+        if payload.guild_id is None:
+            return
+        currency = currency_for_emoji(payload.guild_id, str(payload.emoji))
+        if currency is None:
+            return
+        row = db.execute(
+            "SELECT author_id FROM reacted WHERE message_id=? AND user_id=? AND currency=?",
+            (payload.message_id, payload.user_id, currency),
+        ).fetchone()
+        if not row:
+            return
+        with db:
+            db.execute(
+                "DELETE FROM reacted WHERE message_id=? AND user_id=? AND currency=?",
+                (payload.message_id, payload.user_id, currency),
+            )
+            add_balance(payload.guild_id, currency, row[0], -1)
+    except Exception:
+        traceback.print_exc()
 
-    row = db.execute(
-        "SELECT author_id FROM reactions WHERE message_id=? AND user_id=?",
-        (payload.message_id, payload.user_id),
-    ).fetchone()
-    if not row:
-        return
 
-    with db:
-        db.execute(
-            "DELETE FROM reactions WHERE message_id=? AND user_id=?",
-            (payload.message_id, payload.user_id),
-        )
-        add_balance(payload.guild_id, row[0], -1)
-
-
-# ---------- buttons / views ----------
+# ====================== buttons / views ======================
 class PeriodButton(discord.ui.Button):
     def __init__(self, key):
         super().__init__(label=PERIOD_LABELS[key], style=discord.ButtonStyle.secondary, row=1)
@@ -236,9 +387,7 @@ class BaseView(discord.ui.View):
 
     def sync(self):
         for key, btn in self.period_buttons.items():
-            btn.style = (
-                discord.ButtonStyle.primary if key == self.period else discord.ButtonStyle.secondary
-            )
+            btn.style = discord.ButtonStyle.primary if key == self.period else discord.ButtonStyle.secondary
 
     def build_embed(self):
         raise NotImplementedError
@@ -254,16 +403,20 @@ class BaseView(discord.ui.View):
 
 
 class StatsView(BaseView):
-    def __init__(self, ctx, member):
+    def __init__(self, ctx, member, currency):
         self.ctx = ctx
         self.member = member
+        self.currency = currency
         super().__init__(ctx.author.id)
 
     def build_embed(self):
-        total = get_user_total(self.ctx.guild.id, self.member.id, self.period)
-        embed = discord.Embed(title=f"{CURRENCY.capitalize()} stats", color=STATS_COLOR)
+        gid = self.ctx.guild.id
+        total = get_user_total(gid, self.currency, self.member.id, self.period)
+        label = self.currency.capitalize()
+        icon = currency_icon(gid, self.currency)
+        embed = discord.Embed(title=f"{label} stats", color=STATS_COLOR)
         embed.add_field(name="User", value=self.member.mention, inline=False)
-        embed.add_field(name=f"Total {CURRENCY.capitalize()}s", value=f"`{total}` \U0001F62D", inline=False)
+        embed.add_field(name=f"Total {label}s", value=f"`{total}` {icon}".strip(), inline=False)
         embed.set_thumbnail(url=self.member.display_avatar.url)
         embed.set_footer(
             text=f"Requested by {self.ctx.author.name}", icon_url=self.ctx.author.display_avatar.url
@@ -274,8 +427,9 @@ class StatsView(BaseView):
 class LeaderboardView(BaseView):
     MEDALS = {1: "\U0001F947", 2: "\U0001F948", 3: "\U0001F949"}
 
-    def __init__(self, ctx):
+    def __init__(self, ctx, currency):
         self.ctx = ctx
+        self.currency = currency
         super().__init__(ctx.author.id)
         self.add_item(PageButton("\u2B05\uFE0F", -1))
         self.add_item(PageButton("\u27A1\uFE0F", +1))
@@ -285,23 +439,27 @@ class LeaderboardView(BaseView):
         return member.display_name if member else "Unknown user"
 
     def build_embed(self):
-        rows = get_rankings(self.ctx.guild.id, self.period)
+        gid = self.ctx.guild.id
+        cur = self.currency
+        label = cur.capitalize()
+        rows = get_rankings(gid, cur, self.period)
         total = sum(amount for _, amount in rows)
         pages = max(1, math.ceil(len(rows) / PER_PAGE))
         self.page = min(self.page, pages - 1)
 
-        embed = discord.Embed(title=f"{CURRENCY.capitalize()}s Leaderboard \U0001F62D", color=BOARD_COLOR)
-        icon = self.ctx.guild.icon.url if self.ctx.guild.icon else None
-        embed.set_author(name=f"Server Total {CURRENCY.capitalize()}s: {total}", icon_url=icon)
+        icon = currency_icon(gid, cur)
+        embed = discord.Embed(title=f"{label}s Leaderboard {icon}".strip(), color=BOARD_COLOR)
+        guild_icon = self.ctx.guild.icon.url if self.ctx.guild.icon else None
+        embed.set_author(name=f"Server Total {label}s: {total}", icon_url=guild_icon)
 
         if not rows:
-            embed.description = f"Nobody has any {CURRENCY}s yet."
+            embed.description = f"Nobody has any {cur}s yet."
         else:
             start = self.page * PER_PAGE
             lines = []
             for rank, (uid, amount) in enumerate(rows[start:start + PER_PAGE], start + 1):
-                label = self.MEDALS.get(rank, f"#{rank}")
-                line = f"{label} **{self.name_of(uid)}** \u2014 `{amount} {CURRENCY}s`"
+                medal = self.MEDALS.get(rank, f"#{rank}")
+                line = f"{medal} **{self.name_of(uid)}** \u2014 `{amount} {cur}s`"
                 if uid == self.author_id:
                     line = f"\u27A1\uFE0F {line} **(You)**"
                 lines.append(line)
@@ -311,8 +469,8 @@ class LeaderboardView(BaseView):
             embed.add_field(
                 name="Your Position",
                 value=(
-                    f"#{mine[0]} **{self.ctx.author.display_name}** \u2014 `{mine[1]} {CURRENCY}s`"
-                    if mine else f"You don't have any {CURRENCY}s yet."
+                    f"#{mine[0]} **{self.ctx.author.display_name}** \u2014 `{mine[1]} {cur}s`"
+                    if mine else f"You don't have any {cur}s yet."
                 ),
                 inline=False,
             )
@@ -320,105 +478,239 @@ class LeaderboardView(BaseView):
         return embed
 
 
-async def send_stats(ctx, member):
-    member = member or ctx.author
-    view = StatsView(ctx, member)
+async def send_stats(ctx, member, currency):
+    view = StatsView(ctx, member or ctx.author, currency)
     view.message = await ctx.send(embed=view.build_embed(), view=view)
 
 
-# ---------- sob commands ----------
+async def send_leaderboard(ctx, currency):
+    if currency not in get_currencies(ctx.guild.id):
+        return await ctx.send(f"There's no currency called `{currency}`. See `,currency list`.")
+    view = LeaderboardView(ctx, currency)
+    view.message = await ctx.send(embed=view.build_embed(), view=view)
+
+
+async def parse_member(ctx):
+    tokens = ctx.message.content.split()[1:]
+    if tokens:
+        try:
+            return await commands.MemberConverter().convert(ctx, tokens[0])
+        except commands.BadArgument:
+            pass
+    return ctx.author
+
+
+# ====================== currency commands ======================
 @bot.group(name="sob", invoke_without_command=True)
 @commands.guild_only()
 async def sob(ctx, member: discord.Member = None):
     """,sob [@user] -> show stats"""
-    await send_stats(ctx, member)
+    await send_stats(ctx, member, DEFAULT_CURRENCY)
 
 
 @bot.command(name="sobs", aliases=["bal", "balance"])
 @commands.guild_only()
 async def sobs(ctx, member: discord.Member = None):
     """,sobs [@user] -> show stats"""
-    await send_stats(ctx, member)
+    await send_stats(ctx, member, DEFAULT_CURRENCY)
 
 
-@sob.command(name="give")
-@is_bot_owner()
-@commands.guild_only()
-async def sob_give(ctx, member: discord.Member, amount: int):
-    """Owner only: ,sob give @user amount -> creates currency, takes from nobody"""
+async def set_emoji(ctx, currency, emoji):
+    if len(emoji) > 64:
+        return await ctx.send("That doesn't look like an emoji.")
+    with db:
+        db.execute(
+            "INSERT INTO currencies VALUES (?, ?, ?) "
+            "ON CONFLICT(guild_id, name) DO UPDATE SET emoji=excluded.emoji",
+            (ctx.guild.id, currency, emoji),
+        )
+    await ctx.send(f"Reaction set to {emoji}. Getting it on someone's message now earns 1 {currency}.")
+
+
+async def give_currency(ctx, currency, member, amount):
     if amount <= 0:
         return await ctx.send("Amount must be above 0.")
     with db:
-        add_balance(ctx.guild.id, member.id, amount)
-    await ctx.send(f"Gave **{amount}** {CURRENCY} to {member.mention}.")
+        add_balance(ctx.guild.id, currency, member.id, amount)
+    await ctx.send(f"Gave **{amount}** {currency} to {member.mention}.")
 
 
-@sob.command(name="remove")
-@is_bot_owner()
-@commands.guild_only()
-async def sob_remove(ctx, member: discord.Member, amount: int = None):
-    """Owner only: ,sob remove @user [amount] -> removes sob (all of it if no amount given)"""
-    current = get_balance(ctx.guild.id, member.id)
+async def take_currency(ctx, currency, member, amount):
+    current = get_balance(ctx.guild.id, currency, member.id)
     if current <= 0:
-        return await ctx.send(f"{member.display_name} has no {CURRENCY} to remove.")
+        return await ctx.send(f"{member.display_name} has no {currency} to remove.")
     if amount is None:
         amount = current
     elif amount <= 0:
         return await ctx.send("Amount must be above 0.")
     amount = min(amount, current)
     with db:
-        add_balance(ctx.guild.id, member.id, -amount)
-    await ctx.send(f"Removed **{amount}** {CURRENCY} from {member.mention}.")
+        add_balance(ctx.guild.id, currency, member.id, -amount)
+    await ctx.send(f"Removed **{amount}** {currency} from {member.mention}.")
 
 
-@sob.command(name="emoji")
+@sob.command(name="set", aliases=["emoji"])
 @is_bot_owner()
 @commands.guild_only()
-async def sob_emoji(ctx, emoji: str):
-    """Owner only: ,sob emoji \U0001F62D -> sets the reaction that earns currency"""
+async def sob_set(ctx, emoji: str):
+    """Owner only: ,sob set 😭 -> sets the reaction that earns sob"""
+    await set_emoji(ctx, DEFAULT_CURRENCY, emoji)
+
+
+@sob.command(name="give")
+@is_bot_owner()
+@commands.guild_only()
+async def sob_give(ctx, member: discord.Member, amount: int):
+    """Owner only: ,sob give @user amount"""
+    await give_currency(ctx, DEFAULT_CURRENCY, member, amount)
+
+
+@sob.command(name="remove")
+@is_bot_owner()
+@commands.guild_only()
+async def sob_remove(ctx, member: discord.Member, amount: int = None):
+    """Owner only: ,sob remove @user [amount] (all of it if no amount)"""
+    await take_currency(ctx, DEFAULT_CURRENCY, member, amount)
+
+
+def name_is_free(name, gid):
+    """True if `name` (and the commands a currency would create) clash with nothing."""
+    for n in (name, name + "s", name + "lb"):
+        if bot.get_command(n):
+            return False
+    if name in get_currencies(gid):
+        return False
+    row = db.execute("SELECT 1 FROM rate_commands WHERE guild_id=? AND name=?", (gid, name)).fetchone()
+    return row is None
+
+
+@bot.group(name="currency", invoke_without_command=True)
+@commands.guild_only()
+async def currency_group(ctx):
+    await ctx.send(
+        "`,currency add <name> <emoji>` \u00B7 `,currency remove <name>` \u00B7 `,currency set <name> <emoji>` "
+        "\u00B7 `,currency give <name> @user amount` \u00B7 `,currency take <name> @user [amount]` "
+        "\u00B7 `,currency list`"
+    )
+
+
+@currency_group.command(name="add")
+@is_bot_owner()
+@commands.guild_only()
+async def currency_add(ctx, name: str, emoji: str):
+    """Owner only: ,currency add coin 🪙 -> new currency + its own leaderboard"""
+    name = name.lower()
+    if not re.fullmatch(r"[a-z0-9]{2,15}", name):
+        return await ctx.send("Names must be 2-15 letters/numbers.")
+    if not name_is_free(name, ctx.guild.id):
+        return await ctx.send(f"`{name}` clashes with an existing command or currency.")
+    if len(emoji) > 64:
+        return await ctx.send("That doesn't look like an emoji.")
     with db:
-        db.execute(
-            "INSERT INTO settings VALUES (?, ?) ON CONFLICT(guild_id) DO UPDATE SET emoji=excluded.emoji",
-            (ctx.guild.id, emoji),
-        )
-    await ctx.send(f"Reaction set to {emoji}. Getting it on your messages now earns 1 {CURRENCY}.")
+        db.execute("INSERT INTO currencies VALUES (?, ?, ?)", (ctx.guild.id, name, emoji))
+    embed = discord.Embed(
+        title=f"Currency created: {name} {emoji}",
+        description=(
+            f"React with {emoji} on someone's message to give them 1 {name}.\n\n"
+            f"Leaderboard created automatically:\n"
+            f"`,{name}lb` \u00B7 `,leaderboard {name}`\n"
+            f"Stats: `,{name}s [@user]`"
+        ),
+        color=OK_COLOR,
+    )
+    await ctx.send(embed=embed)
+
+
+@currency_group.command(name="remove")
+@is_bot_owner()
+@commands.guild_only()
+async def currency_remove(ctx, name: str):
+    """Owner only: ,currency remove coin"""
+    name = name.lower()
+    if name == DEFAULT_CURRENCY:
+        return await ctx.send("The default currency can't be removed.")
+    if name not in get_currencies(ctx.guild.id):
+        return await ctx.send(f"There's no currency called `{name}`.")
+    with db:
+        for table in ("currencies", "wallets", "earn_log", "reacted"):
+            column = "name" if table == "currencies" else "currency"
+            db.execute(f"DELETE FROM {table} WHERE guild_id=? AND {column}=?", (ctx.guild.id, name))
+    await ctx.send(f"Removed the **{name}** currency and its leaderboard.")
+
+
+@currency_group.command(name="set")
+@is_bot_owner()
+@commands.guild_only()
+async def currency_set(ctx, name: str, emoji: str):
+    """Owner only: ,currency set coin 🪙 -> change the earning reaction"""
+    name = name.lower()
+    if name not in get_currencies(ctx.guild.id):
+        return await ctx.send(f"There's no currency called `{name}`.")
+    await set_emoji(ctx, name, emoji)
+
+
+@currency_group.command(name="give")
+@is_bot_owner()
+@commands.guild_only()
+async def currency_give(ctx, name: str, member: discord.Member, amount: int):
+    name = name.lower()
+    if name not in get_currencies(ctx.guild.id):
+        return await ctx.send(f"There's no currency called `{name}`.")
+    await give_currency(ctx, name, member, amount)
+
+
+@currency_group.command(name="take")
+@is_bot_owner()
+@commands.guild_only()
+async def currency_take(ctx, name: str, member: discord.Member, amount: int = None):
+    name = name.lower()
+    if name not in get_currencies(ctx.guild.id):
+        return await ctx.send(f"There's no currency called `{name}`.")
+    await take_currency(ctx, name, member, amount)
+
+
+@currency_group.command(name="list")
+@commands.guild_only()
+async def currency_list(ctx):
+    unknown = "\u2753"
+    lines = []
+    for name, emoji in get_currencies(ctx.guild.id).items():
+        lines.append(f"{emoji or unknown} **{name}** \u2014 `,{name}lb` \u00B7 `,{name}s`")
+    await ctx.send(embed=discord.Embed(title="Currencies", description="\n".join(lines), color=BOARD_COLOR))
 
 
 @bot.command()
 @commands.guild_only()
-async def give(ctx, member: discord.Member, amount: int):
-    """,give @user amount -> transfers from your balance"""
+async def give(ctx, member: discord.Member, amount: int, currency: str = DEFAULT_CURRENCY):
+    """,give @user amount [currency] -> transfers from your balance"""
+    currency = currency.lower()
+    if currency not in get_currencies(ctx.guild.id):
+        return await ctx.send(f"There's no currency called `{currency}`.")
     if amount <= 0:
         return await ctx.send("Amount must be above 0.")
     if member.bot or member.id == ctx.author.id:
         return await ctx.send("You can't give to yourself or a bot.")
-
+    gid = ctx.guild.id
     with db:
-        if get_balance(ctx.guild.id, ctx.author.id) < amount:
-            return await ctx.send(f"You don't have enough {CURRENCY}.")
-        add_balance(ctx.guild.id, ctx.author.id, -amount)
-        add_balance(ctx.guild.id, member.id, amount)
-    await ctx.send(f"{ctx.author.mention} gave **{amount}** {CURRENCY} to {member.mention}.")
+        if get_balance(gid, currency, ctx.author.id) < amount:
+            return await ctx.send(f"You don't have enough {currency}.")
+        add_balance(gid, currency, ctx.author.id, -amount)
+        add_balance(gid, currency, member.id, amount)
+    await ctx.send(f"{ctx.author.mention} gave **{amount}** {currency} to {member.mention}.")
 
 
 @bot.command(aliases=["lb", "top"])
 @commands.guild_only()
-async def leaderboard(ctx):
-    """,leaderboard -> paged leaderboard with All / 1d / 7d"""
-    view = LeaderboardView(ctx)
-    view.message = await ctx.send(embed=view.build_embed(), view=view)
+async def leaderboard(ctx, currency: str = DEFAULT_CURRENCY):
+    """,leaderboard [currency] -> paged leaderboard with All / 1d / 7d"""
+    await send_leaderboard(ctx, currency.lower())
 
 
-# ---------- findmatch ----------
-
-
-def build_match_embed(a: discord.Member, b: discord.Member, score: int, tagline: str) -> discord.Embed:
+# ====================== findmatch ======================
+def build_match_embed(a, b, score, tagline):
     embed = discord.Embed(
         title="\u2764\ufe0f Match Results",
-        description=(
-            f"**{a.display_name}** and **{b.display_name}**\n"
-            f"Compatibility: **{score}%**"
-        ),
+        description=f"**{a.display_name}** and **{b.display_name}**\nCompatibility: **{score}%**",
         color=discord.Color.from_str("#C8102E"),
     )
     embed.set_author(name=a.display_name, icon_url=a.display_avatar.url)
@@ -433,8 +725,7 @@ def build_match_embed(a: discord.Member, b: discord.Member, score: int, tagline:
 @commands.cooldown(1, 10, commands.BucketType.user)
 async def findmatch(ctx, mode: str = None):
     """,findmatch -> matches YOU with a random member. ,findmatch ping -> pings you both."""
-    ping = (mode or "").lower() == "ping"
-
+    ping = (mode or "").lower() in ("ping", "p")
     others = [m for m in ctx.guild.members if not m.bot and m.id != ctx.author.id]
     if not others:
         ctx.command.reset_cooldown(ctx)
@@ -443,31 +734,346 @@ async def findmatch(ctx, mode: str = None):
     loading = await ctx.send(
         embed=discord.Embed(description="\u2726 finding the best match for you \u2726", color=MATCH_COLOR)
     )
-    a, b = ctx.author, random.choice(others)  # you + a random member
-
-    # Same pair always gets the same score and tagline
-    rng = random.Random(f"{min(a.id, b.id)}-{max(a.id, b.id)}")
+    a, b = ctx.author, random.choice(others)
+    rng = random.Random(f"{min(a.id, b.id)}-{max(a.id, b.id)}")   # same pair = same score
     score = rng.randint(1, 100)
-    tagline = rng.choice(TAGLINES)
-    embed = build_match_embed(a, b, score, tagline)
+    embed = build_match_embed(a, b, score, rng.choice(TAGLINES))
 
     await asyncio.sleep(1)
     if ping:
-        # a fresh message so the mentions actually notify
         try:
             await loading.delete()
         except discord.HTTPException:
             pass
-        await ctx.send(
-            f"{a.mention} \u2764\ufe0f {b.mention}",
-            embed=embed,
-            allowed_mentions=discord.AllowedMentions(users=True),
-        )
+        await ctx.send(f"{a.mention} \u2764\ufe0f {b.mention}", embed=embed)
     else:
         await loading.edit(content="\u2764\ufe0f **Match Found!**", embed=embed)
 
 
-# ---------- events ----------
+# ====================== custom meter commands (,command add gay) ======================
+async def run_rate(ctx, name):
+    member = await parse_member(ctx)
+    pct = random.randint(0, 100)
+    msg = await ctx.send(embed=discord.Embed(description="\U0001F50D scanning...", color=RATE_COLOR))
+    await asyncio.sleep(1)
+    embed = discord.Embed(
+        description=f"**{member.display_name}** is **{pct}%** {name}\n`{make_bar(pct)}` {pct}%",
+        color=RATE_COLOR,
+    )
+    embed.set_author(name=member.display_name, icon_url=member.display_avatar.url)
+    await msg.edit(embed=embed)
+
+
+@bot.group(name="command", invoke_without_command=True)
+@commands.guild_only()
+async def command_group(ctx):
+    await ctx.send("`,command add <name>` \u00B7 `,command remove <name>` \u00B7 `,command list`")
+
+
+@command_group.command(name="add")
+@is_bot_owner()
+@commands.guild_only()
+async def command_add(ctx, name: str):
+    """Owner only: ,command add gay -> creates ,gay ('X is 27% gay' meter)"""
+    name = name.lower().lstrip(PREFIX)
+    if not re.fullmatch(r"[a-z0-9_]{2,20}", name):
+        return await ctx.send("Names must be 2-20 letters/numbers.")
+    if not name_is_free(name, ctx.guild.id):
+        return await ctx.send(f"`{name}` clashes with an existing command or currency.")
+    with db:
+        db.execute("INSERT INTO rate_commands VALUES (?, ?)", (ctx.guild.id, name))
+    embed = discord.Embed(
+        title=f"Command created: ,{name}",
+        description=f"Try `,{name}` or `,{name} @user` \u2014 it shows how {name} you are.",
+        color=OK_COLOR,
+    )
+    await ctx.send(embed=embed)
+
+
+@command_group.command(name="remove")
+@is_bot_owner()
+@commands.guild_only()
+async def command_remove(ctx, name: str):
+    name = name.lower().lstrip(PREFIX)
+    with db:
+        cur = db.execute("DELETE FROM rate_commands WHERE guild_id=? AND name=?", (ctx.guild.id, name))
+    await ctx.send(f"Removed `,{name}`." if cur.rowcount else f"There's no custom command `,{name}`.")
+
+
+@command_group.command(name="list")
+@commands.guild_only()
+async def command_list(ctx):
+    rows = db.execute("SELECT name FROM rate_commands WHERE guild_id=?", (ctx.guild.id,)).fetchall()
+    text = ", ".join(f"`,{n}`" for (n,) in rows) or "None yet. Owner can use `,command add <name>`."
+    await ctx.send(embed=discord.Embed(title="Custom commands", description=text[:4000], color=RATE_COLOR))
+
+
+# ====================== aliases (,alias add fm p = findmatch ping) ======================
+@bot.group(name="alias", invoke_without_command=True)
+@commands.guild_only()
+async def alias_group(ctx):
+    await ctx.send("`,alias add fm p = findmatch ping` \u00B7 `,alias remove fm p` \u00B7 `,alias list`")
+
+
+@alias_group.command(name="add")
+@is_bot_owner()
+@commands.guild_only()
+async def alias_add(ctx, *, text: str):
+    """Owner only: ,alias add fm p = findmatch ping"""
+    if "=" not in text:
+        return await ctx.send("Use: `,alias add fm p = findmatch ping`")
+    short, full = (part.strip().lstrip(PREFIX) for part in text.split("=", 1))
+    short = " ".join(short.lower().split())
+    full = " ".join(full.split())
+    if not short or not full:
+        return await ctx.send("Use: `,alias add fm p = findmatch ping`")
+    with db:
+        db.execute(
+            "INSERT INTO aliases VALUES (?, ?, ?) ON CONFLICT(guild_id, short) DO UPDATE SET full=excluded.full",
+            (ctx.guild.id, short, full),
+        )
+    await ctx.send(f"Alias saved: `,{short}` \u2192 `,{full}`")
+
+
+@alias_group.command(name="remove")
+@is_bot_owner()
+@commands.guild_only()
+async def alias_remove(ctx, *, short: str):
+    short = " ".join(short.lower().lstrip(PREFIX).split())
+    with db:
+        cur = db.execute("DELETE FROM aliases WHERE guild_id=? AND short=?", (ctx.guild.id, short))
+    await ctx.send(f"Removed alias `,{short}`." if cur.rowcount else f"There's no alias `,{short}`.")
+
+
+@alias_group.command(name="list")
+@commands.guild_only()
+async def alias_list(ctx):
+    rows = db.execute("SELECT short, full FROM aliases WHERE guild_id=? ORDER BY short", (ctx.guild.id,)).fetchall()
+    text = "\n".join(f"`,{s}` \u2192 `,{f}`" for s, f in rows) or "No aliases yet."
+    await ctx.send(embed=discord.Embed(title="Aliases", description=text[:4000], color=BOARD_COLOR))
+
+
+# ====================== marking (bot reacts to a user's messages) ======================
+async def probe_emoji(ctx, emoji):
+    """Check the bot can use the emoji by reacting to the command message."""
+    try:
+        await ctx.message.add_reaction(emoji)
+        await ctx.message.remove_reaction(emoji, bot.user)
+        return True
+    except discord.HTTPException:
+        return False
+
+
+@bot.command(name="mark")
+@can_mark()
+@commands.guild_only()
+async def mark(ctx, member: discord.Member, emoji: str):
+    """,mark @user <emoji> -> the bot reacts to everything that user sends (Manage Roles)"""
+    if not await probe_emoji(ctx, emoji):
+        return await ctx.send("I can't use that emoji. Try a normal emoji or one from this server.")
+    with db:
+        db.execute(
+            "INSERT INTO marks VALUES (?, ?, ?) ON CONFLICT(guild_id, user_id) DO UPDATE SET emoji=excluded.emoji",
+            (ctx.guild.id, member.id, emoji),
+        )
+    marks_cache[(ctx.guild.id, member.id)] = emoji
+    await ctx.send(f"Marked {member.mention} with {emoji}.")
+
+
+@bot.command(name="unmark")
+@can_mark()
+@commands.guild_only()
+async def unmark(ctx, member: discord.Member):
+    with db:
+        db.execute("DELETE FROM marks WHERE guild_id=? AND user_id=?", (ctx.guild.id, member.id))
+    marks_cache.pop((ctx.guild.id, member.id), None)
+    await ctx.send(f"Unmarked {member.mention}.")
+
+
+@bot.command(name="marks")
+@commands.guild_only()
+async def marks(ctx):
+    rows = [(u, e) for (g, u), e in marks_cache.items() if g == ctx.guild.id]
+    text = "\n".join(f"<@{u}> {e}" for u, e in rows) or "Nobody is marked."
+    await ctx.send(embed=discord.Embed(title="Marked users", description=text[:4000], color=BOARD_COLOR),
+                   allowed_mentions=discord.AllowedMentions.none())
+
+
+# ====================== ping / announcements / command list ======================
+def fmt_uptime(seconds):
+    seconds = int(seconds)
+    d, rem = divmod(seconds, 86400)
+    h, rem = divmod(rem, 3600)
+    m, s = divmod(rem, 60)
+    return (f"{d}d " if d else "") + f"{h}h {m}m {s}s"
+
+
+@bot.command(name="ping")
+async def ping(ctx):
+    """,ping -> shows the bot is active"""
+    embed = discord.Embed(title="\U0001F3D3 Pong!", color=OK_COLOR)
+    embed.add_field(name="Latency", value=f"`{round(bot.latency * 1000)} ms`")
+    embed.add_field(name="Uptime", value=f"`{fmt_uptime(time.time() - START_TIME)}`")
+    await ctx.send(embed=embed)
+
+
+@bot.group(name="announce", invoke_without_command=True)
+@commands.guild_only()
+async def announce_group(ctx):
+    await ctx.send("`,announce set [#channel]` \u00B7 `,announce off`")
+
+
+@announce_group.command(name="set")
+@is_bot_owner()
+@commands.guild_only()
+async def announce_set(ctx, channel: discord.TextChannel = None):
+    """Owner only: the bot posts 'online' here every time it starts"""
+    channel = channel or ctx.channel
+    with db:
+        db.execute(
+            "INSERT INTO announce VALUES (?, ?) ON CONFLICT(guild_id) DO UPDATE SET channel_id=excluded.channel_id",
+            (ctx.guild.id, channel.id),
+        )
+    await ctx.send(f"I'll announce when I'm online in {channel.mention}.")
+
+
+@announce_group.command(name="off")
+@is_bot_owner()
+@commands.guild_only()
+async def announce_off(ctx):
+    with db:
+        db.execute("DELETE FROM announce WHERE guild_id=?", (ctx.guild.id,))
+    await ctx.send("Online announcements turned off.")
+
+
+@bot.command(name="commands", aliases=["help"])
+@commands.guild_only()
+async def commands_list(ctx):
+    """,commands -> everything the bot can do"""
+    gid = ctx.guild.id
+    embed = discord.Embed(title="Commands", color=BOARD_COLOR)
+
+    money = [
+        "`,sobs [@user]` \u2014 your stats",
+        "`,leaderboard [currency]` \u2014 top list (`,lb`)",
+        "`,give @user amount [currency]` \u2014 send currency",
+    ]
+    for name in get_currencies(gid):
+        if name != DEFAULT_CURRENCY:
+            money.append(f"`,{name}s [@user]` \u00B7 `,{name}lb`")
+    embed.add_field(name="Currency", value="\n".join(money), inline=False)
+
+    fun = ["`,findmatch` \u2014 match with a random member", "`,findmatch ping` \u2014 and ping you both"]
+    custom = db.execute("SELECT name FROM rate_commands WHERE guild_id=?", (gid,)).fetchall()
+    if custom:
+        fun.append("Meters: " + ", ".join(f"`,{n}`" for (n,) in custom))
+    embed.add_field(name="Fun", value="\n".join(fun)[:1000], inline=False)
+
+    embed.add_field(
+        name="Info",
+        value="`,ping` \u2014 is the bot active?\n`,commands` \u2014 this list\n"
+              "`,marks` \u00B7 `,currency list` \u00B7 `,alias list` \u00B7 `,command list`",
+        inline=False,
+    )
+    embed.add_field(
+        name="Marking (Manage Roles)",
+        value="`,mark @user <emoji>` \u00B7 `,unmark @user`",
+        inline=False,
+    )
+    aliases = db.execute("SELECT short, full FROM aliases WHERE guild_id=? ORDER BY short", (gid,)).fetchall()
+    if aliases:
+        embed.add_field(
+            name="Short forms",
+            value="\n".join(f"`,{s}` \u2192 `,{f}`" for s, f in aliases)[:1000],
+            inline=False,
+        )
+    embed.add_field(
+        name="Owner only",
+        value="`,sob set/give/remove` \u00B7 `,currency add/remove/set/give/take`\n"
+              "`,command add/remove` \u00B7 `,alias add/remove` \u00B7 `,announce set/off`",
+        inline=False,
+    )
+    await ctx.send(embed=embed)
+
+
+# ====================== message routing ======================
+dyn_cd = commands.CooldownMapping.from_cooldown(1, 4.0, commands.BucketType.user)
+
+
+async def run_dynamic(ctx):
+    """Custom meter commands and the auto-made currency commands (,coinlb / ,coins)."""
+    name = (ctx.invoked_with or "").lower()
+    if not name or ctx.guild is None:
+        return
+    gid = ctx.guild.id
+
+    is_rate = db.execute("SELECT 1 FROM rate_commands WHERE guild_id=? AND name=?", (gid, name)).fetchone()
+    currency = None
+    want_board = False
+    if not is_rate:
+        for cur in get_currencies(gid):
+            if name in (cur, cur + "s"):
+                currency = cur
+            elif name == cur + "lb":
+                currency, want_board = cur, True
+    if not is_rate and currency is None:
+        return
+
+    wait = dyn_cd.get_bucket(ctx.message).update_rate_limit()
+    if wait:
+        return await ctx.send(f"\u23F3 Wait **{math.ceil(wait)}s** before using this again.")
+
+    if is_rate:
+        await run_rate(ctx, name)
+    elif want_board:
+        await send_leaderboard(ctx, currency)
+    else:
+        await send_stats(ctx, await parse_member(ctx), currency)
+
+
+async def mark_message(message, emoji):
+    try:
+        await message.add_reaction(emoji)
+    except discord.HTTPException:
+        pass
+
+
+@bot.event
+async def on_message(message: discord.Message):
+    try:
+        remember_author(message.id, message.author.id, message.author.bot)
+        if message.author.bot or message.guild is None:
+            return
+
+        emoji = marks_cache.get((message.guild.id, message.author.id))
+        if emoji:
+            spawn(mark_message(message, emoji))
+
+        content = message.content
+        if content.startswith(PREFIX):
+            expanded = expand_alias(message.guild.id, content[len(PREFIX):])
+            if expanded is not None:
+                message.content = PREFIX + expanded
+            ctx = await bot.get_context(message)
+            if ctx.valid:
+                await bot.invoke(ctx)
+            else:
+                await run_dynamic(ctx)
+            return
+
+        lowered = content.lower()
+        for word, reply in AUTO_REPLIES.items():
+            if re.search(rf"\b{re.escape(word)}\b", lowered):
+                now = time.time()
+                if now - auto_last.get(message.channel.id, 0) >= AUTO_REPLY_COOLDOWN:
+                    auto_last[message.channel.id] = now
+                    await message.channel.send(reply)
+                break
+    except Exception:
+        traceback.print_exc()
+
+
+# ====================== errors / startup ======================
 @bot.event
 async def on_command_error(ctx, error):
     if isinstance(error, commands.CommandOnCooldown):
@@ -475,20 +1081,67 @@ async def on_command_error(ctx, error):
     elif isinstance(error, commands.NotOwner):
         await ctx.send("Only the bot owner can use that.")
     elif isinstance(error, commands.MissingPermissions):
-        await ctx.send("You don't have permission to use that.")
+        need = ", ".join(p.replace("_", " ").title() for p in error.missing_permissions)
+        await ctx.send(f"You need the **{need}** permission to use that.")
     elif isinstance(error, commands.MissingRequiredArgument):
-        await ctx.send(f"Missing argument: `{error.param.name}`.")
+        await ctx.send(f"Missing argument: `{error.param.name}`. Try `,commands`.")
     elif isinstance(error, commands.BadArgument):
         await ctx.send(f"Usage problem: {error}")
-    elif isinstance(error, (commands.CommandNotFound, commands.NoPrivateMessage)):
+    elif isinstance(error, (commands.CommandNotFound, commands.NoPrivateMessage, commands.CheckFailure)):
         pass
     else:
-        raise error
+        original = getattr(error, "original", error)
+        traceback.print_exception(type(original), original, original.__traceback__)
+        try:
+            await ctx.send("Something went wrong, try again in a moment.")
+        except discord.HTTPException:
+            pass
+
+
+@tasks.loop(hours=1)
+async def housekeeping():
+    """Keeps the database and memory small."""
+    now = int(time.time())
+    with db:
+        db.execute("DELETE FROM earn_log WHERE ts < ?", (now - 8 * 86400,))
+        db.execute("DELETE FROM reacted WHERE ts > 0 AND ts < ?", (now - 30 * 86400,))
+    for channel_id in [c for c, t in auto_last.items() if time.time() - t > 3600]:
+        auto_last.pop(channel_id, None)
+
+
+@bot.event
+async def setup_hook():
+    housekeeping.start()
+
+
+announced = False
 
 
 @bot.event
 async def on_ready():
+    global announced
     print(f"Logged in as {bot.user}")
+    if announced:   # on_ready also fires after reconnects
+        return
+    announced = True
+
+    channel_ids = {row[0] for row in db.execute("SELECT channel_id FROM announce").fetchall()}
+    if ANNOUNCE_CHANNEL_ID:
+        channel_ids.add(ANNOUNCE_CHANNEL_ID)
+    embed = discord.Embed(
+        title="\U0001F7E2 Bot is online",
+        description=f"**{bot.user.name}** is active.\nLatency: `{round(bot.latency * 1000)} ms`",
+        color=OK_COLOR,
+        timestamp=discord.utils.utcnow(),
+    )
+    for channel_id in channel_ids:
+        channel = bot.get_channel(channel_id)
+        if channel is None:
+            continue
+        try:
+            await channel.send(embed=embed)
+        except discord.HTTPException as exc:
+            print(f"[announce] can't post in {channel_id}: {exc}")
 
 
 token = os.getenv("DISCORD_TOKEN")
