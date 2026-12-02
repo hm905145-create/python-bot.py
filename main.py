@@ -20,6 +20,8 @@ VIEW_TIMEOUT = 120
 AUTO_REPLIES = {"envy": "envy is a rundi"}       # trigger word -> reply
 AUTO_REPLY_COOLDOWN = 4                          # seconds, per channel
 START_TIME = time.time()
+BOT_VERSION = "v4"                               # shown in ,ping / ,help / startup log
+DEFAULT_SOB_EMOJI = os.getenv("SOB_EMOJI", "\U0001F62D")   # earns sob even before ,sob set
 
 STATS_COLOR = discord.Color.from_str("#4E6A7B")
 BOARD_COLOR = discord.Color.from_str("#5865F2")
@@ -82,6 +84,10 @@ def can_mark():
     return commands.check(predicate)
 
 
+class GlobalCooldown(commands.CheckFailure):
+    """Raised by the spam limiter; ignored quietly so spam can't make the bot spam back."""
+
+
 # one command per user every 2 seconds (the owner is exempt) so spam can't overload the bot
 global_cd = commands.CooldownMapping.from_cooldown(1, 2.0, commands.BucketType.user)
 
@@ -91,9 +97,8 @@ async def global_cooldown(ctx):
     if ctx.author.id == OWNER_ID:
         return True
     bucket = global_cd.get_bucket(ctx.message)
-    retry = bucket.update_rate_limit()
-    if retry:
-        raise commands.CommandOnCooldown(bucket, retry, commands.BucketType.user)
+    if bucket.update_rate_limit():
+        raise GlobalCooldown()
     return True
 
 
@@ -118,6 +123,8 @@ CREATE TABLE IF NOT EXISTS marks (
     guild_id INTEGER, user_id INTEGER, emoji TEXT, PRIMARY KEY (guild_id, user_id));
 CREATE TABLE IF NOT EXISTS announce (
     guild_id INTEGER PRIMARY KEY, channel_id INTEGER);
+CREATE TABLE IF NOT EXISTS guild_settings (
+    guild_id INTEGER, key TEXT, value TEXT, PRIMARY KEY (guild_id, key));
 """
 
 db = sqlite3.connect(DB_PATH)
@@ -162,6 +169,8 @@ def get_currencies(gid):
         with db:
             db.execute("INSERT OR IGNORE INTO currencies VALUES (?, ?, NULL)", (gid, DEFAULT_CURRENCY))
         cur[DEFAULT_CURRENCY] = None
+    if not cur[DEFAULT_CURRENCY]:
+        cur[DEFAULT_CURRENCY] = DEFAULT_SOB_EMOJI   # built-in default until the owner sets another
     return cur
 
 
@@ -174,10 +183,7 @@ def currency_for_emoji(gid, emoji):
 
 
 def currency_icon(gid, name):
-    emoji = get_currencies(gid).get(name)
-    if emoji:
-        return emoji
-    return "\U0001F62D" if name == DEFAULT_CURRENCY else ""
+    return get_currencies(gid).get(name) or ""
 
 
 def get_balance(gid, cur, uid):
@@ -249,6 +255,20 @@ def expand_alias(gid, text):
     return " ".join([best[1]] + tokens[len(best[0]):])
 
 
+def get_setting(gid, key, default=None):
+    row = db.execute("SELECT value FROM guild_settings WHERE guild_id=? AND key=?", (gid, key)).fetchone()
+    return row[0] if row else default
+
+
+def set_setting(gid, key, value):
+    with db:
+        db.execute(
+            "INSERT INTO guild_settings VALUES (?, ?, ?) "
+            "ON CONFLICT(guild_id, key) DO UPDATE SET value=excluded.value",
+            (gid, key, str(value)),
+        )
+
+
 def make_bar(pct):
     filled = pct // 10
     return "\u25B0" * filled + "\u25B1" * (10 - filled)
@@ -262,6 +282,12 @@ marks_cache = {
 msg_authors = {}   # message_id -> (author_id, is_bot): lets reactions count without an API call
 auto_last = {}     # channel_id -> last auto-reply time
 background = set()
+rstats = {"seen": 0, "counted": 0, "last": "nothing yet"}   # for ,sob debug
+
+
+def note(reason):
+    rstats["last"] = f"{reason} ({time.strftime('%H:%M:%S')})"
+    print(f"[reaction] {reason}")
 
 
 def remember_author(message_id, author_id, is_bot):
@@ -286,6 +312,7 @@ async def on_raw_reaction_add(payload: discord.RawReactionActionEvent):
         currency = currency_for_emoji(payload.guild_id, str(payload.emoji))
         if currency is None:
             return
+        rstats["seen"] += 1
 
         info = msg_authors.get(payload.message_id)
         if info is None:
@@ -293,15 +320,16 @@ async def on_raw_reaction_add(payload: discord.RawReactionActionEvent):
                 channel = bot.get_partial_messageable(payload.channel_id, guild_id=payload.guild_id)
                 msg = await channel.fetch_message(payload.message_id)
             except discord.HTTPException as exc:
-                print(f"[reaction] can't read message {payload.message_id}: {exc} "
-                      "(bot needs View Channel + Read Message History)")
+                note(f"can't read the message: {exc} - bot needs View Channel + Read Message History")
                 return
             info = (msg.author.id, msg.author.bot)
             remember_author(payload.message_id, *info)
 
         author_id, author_is_bot = info
-        if author_is_bot or author_id == payload.user_id:   # no bots, no self-reacting
-            return
+        if author_is_bot:
+            return note("ignored: the message was written by a bot")
+        if author_id == payload.user_id and get_setting(payload.guild_id, "self_react", "off") != "on":
+            return note("ignored: you reacted to your OWN message (turn on with ,sob self on)")
 
         with db:
             cur = db.execute(
@@ -310,6 +338,9 @@ async def on_raw_reaction_add(payload: discord.RawReactionActionEvent):
             )
             if cur.rowcount:   # counts once per reactor per message
                 add_balance(payload.guild_id, currency, author_id, 1)
+                rstats["counted"] += 1
+            else:
+                note("ignored: this person already reacted to that message")
     except Exception:
         traceback.print_exc()
 
@@ -549,12 +580,57 @@ async def take_currency(ctx, currency, member, amount):
     await ctx.send(f"Removed **{amount}** {currency} from {member.mention}.")
 
 
-@sob.command(name="set", aliases=["emoji"])
+@sob.command(name="set", aliases=["emoji", "add"])
 @is_bot_owner()
 @commands.guild_only()
 async def sob_set(ctx, emoji: str):
     """Owner only: ,sob set 😭 -> sets the reaction that earns sob"""
     await set_emoji(ctx, DEFAULT_CURRENCY, emoji)
+
+
+@sob.command(name="self")
+@is_bot_owner()
+@commands.guild_only()
+async def sob_self(ctx, state: str = None):
+    """Owner only: ,sob self on|off -> do reactions on your OWN messages count?"""
+    if (state or "").lower() not in ("on", "off"):
+        now = get_setting(ctx.guild.id, "self_react", "off")
+        return await ctx.send(f"Self-reactions are **{now}**. Use `,sob self on` or `,sob self off`.")
+    set_setting(ctx.guild.id, "self_react", state.lower())
+    await ctx.send(f"Reacting to your own messages now {'counts' if state.lower() == 'on' else 'does not count'}.")
+
+
+@sob.command(name="debug")
+@is_bot_owner()
+@commands.guild_only()
+async def sob_debug(ctx):
+    """Owner only: why aren't sobs counting? shows the bot's setup"""
+    gid = ctx.guild.id
+    perms = ctx.channel.permissions_for(ctx.guild.me)
+    mark = lambda ok: "\u2705" if ok else "\u274C"
+    emoji = get_currencies(gid)[DEFAULT_CURRENCY]
+    embed = discord.Embed(title=f"Sob debug \u2014 {BOT_VERSION}", color=STATS_COLOR)
+    embed.add_field(name="Reaction that earns sob", value=emoji, inline=False)
+    embed.add_field(
+        name="Bot permissions in this channel",
+        value="\n".join(
+            f"{mark(getattr(perms, attr))} {label}"
+            for attr, label in (
+                ("view_channel", "View Channel"),
+                ("read_message_history", "Read Message History"),
+                ("add_reactions", "Add Reactions"),
+                ("send_messages", "Send Messages"),
+                ("embed_links", "Embed Links"),
+            )
+        ),
+        inline=False,
+    )
+    embed.add_field(name="Reacting to your own message counts", value=get_setting(gid, "self_react", "off"))
+    embed.add_field(name="Matching reactions seen", value=str(rstats["seen"]))
+    embed.add_field(name="Counted", value=str(rstats["counted"]))
+    embed.add_field(name="Last reaction result", value=rstats["last"], inline=False)
+    embed.add_field(name="Database file", value=f"`{DB_PATH}`", inline=False)
+    await ctx.send(embed=embed)
 
 
 @sob.command(name="give")
@@ -914,6 +990,7 @@ async def ping(ctx):
     embed = discord.Embed(title="\U0001F3D3 Pong!", color=OK_COLOR)
     embed.add_field(name="Latency", value=f"`{round(bot.latency * 1000)} ms`")
     embed.add_field(name="Uptime", value=f"`{fmt_uptime(time.time() - START_TIME)}`")
+    embed.set_footer(text=f"Version {BOT_VERSION}")
     await ctx.send(embed=embed)
 
 
@@ -946,40 +1023,41 @@ async def announce_off(ctx):
     await ctx.send("Online announcements turned off.")
 
 
-@bot.command(name="commands", aliases=["help"])
+@bot.command(name="help", aliases=["commands", "cmds"])
 @commands.guild_only()
-async def commands_list(ctx):
-    """,commands -> everything the bot can do"""
+async def help_command(ctx):
+    """,help -> everything the bot can do"""
     gid = ctx.guild.id
-    embed = discord.Embed(title="Commands", color=BOARD_COLOR)
+    embed = discord.Embed(title="All commands", description=f"Prefix: `{PREFIX}`", color=BOARD_COLOR)
 
     money = [
-        "`,sobs [@user]` \u2014 your stats",
-        "`,leaderboard [currency]` \u2014 top list (`,lb`)",
+        "`,sobs [@user]` \u2014 stats (also `,sob` / `,bal`)",
+        "`,leaderboard [currency]` \u2014 top list (`,lb` / `,top`)",
         "`,give @user amount [currency]` \u2014 send currency",
     ]
     for name in get_currencies(gid):
         if name != DEFAULT_CURRENCY:
-            money.append(f"`,{name}s [@user]` \u00B7 `,{name}lb`")
-    embed.add_field(name="Currency", value="\n".join(money), inline=False)
+            money.append(f"`,{name}s [@user]` \u00B7 `,{name}lb` \u2014 the {name} currency")
+    embed.add_field(name="Currency", value="\n".join(money)[:1000], inline=False)
 
     fun = ["`,findmatch` \u2014 match with a random member", "`,findmatch ping` \u2014 and ping you both"]
     custom = db.execute("SELECT name FROM rate_commands WHERE guild_id=?", (gid,)).fetchall()
     if custom:
-        fun.append("Meters: " + ", ".join(f"`,{n}`" for (n,) in custom))
+        fun.append("Meters: " + ", ".join(f"`,{n}`" for (n,) in custom) + " (add `@user` to rate someone)")
     embed.add_field(name="Fun", value="\n".join(fun)[:1000], inline=False)
 
     embed.add_field(
-        name="Info",
-        value="`,ping` \u2014 is the bot active?\n`,commands` \u2014 this list\n"
-              "`,marks` \u00B7 `,currency list` \u00B7 `,alias list` \u00B7 `,command list`",
+        name="Marking (Manage Roles)",
+        value="`,mark @user <emoji>` \u2014 bot reacts to their messages\n`,unmark @user` \u00B7 `,marks`",
         inline=False,
     )
     embed.add_field(
-        name="Marking (Manage Roles)",
-        value="`,mark @user <emoji>` \u00B7 `,unmark @user`",
+        name="Info",
+        value="`,help` \u2014 this list\n`,ping` \u2014 is the bot active?\n"
+              "`,currency list` \u00B7 `,command list` \u00B7 `,alias list`",
         inline=False,
     )
+
     aliases = db.execute("SELECT short, full FROM aliases WHERE guild_id=? ORDER BY short", (gid,)).fetchall()
     if aliases:
         embed.add_field(
@@ -987,12 +1065,20 @@ async def commands_list(ctx):
             value="\n".join(f"`,{s}` \u2192 `,{f}`" for s, f in aliases)[:1000],
             inline=False,
         )
+
     embed.add_field(
         name="Owner only",
-        value="`,sob set/give/remove` \u00B7 `,currency add/remove/set/give/take`\n"
-              "`,command add/remove` \u00B7 `,alias add/remove` \u00B7 `,announce set/off`",
+        value=(
+            "`,sob set <emoji>` \u00B7 `,sob give @user n` \u00B7 `,sob remove @user [n]`\n"
+            "`,sob self on|off` \u00B7 `,sob debug`\n"
+            "`,currency add <name> <emoji>` \u00B7 `remove` \u00B7 `set` \u00B7 `give` \u00B7 `take`\n"
+            "`,command add <name>` \u00B7 `,command remove <name>`\n"
+            "`,alias add fm p = findmatch ping` \u00B7 `,alias remove fm p`\n"
+            "`,announce set [#channel]` \u00B7 `,announce off`"
+        ),
         inline=False,
     )
+    embed.set_footer(text=f"Version {BOT_VERSION}")
     await ctx.send(embed=embed)
 
 
@@ -1084,7 +1170,8 @@ async def on_command_error(ctx, error):
         need = ", ".join(p.replace("_", " ").title() for p in error.missing_permissions)
         await ctx.send(f"You need the **{need}** permission to use that.")
     elif isinstance(error, commands.MissingRequiredArgument):
-        await ctx.send(f"Missing argument: `{error.param.name}`. Try `,commands`.")
+        usage = f"{PREFIX}{ctx.command.qualified_name} {ctx.command.signature}".strip()
+        await ctx.send(f"Missing `{error.param.name}`. Usage: `{usage}`  (all commands: `,help`)")
     elif isinstance(error, commands.BadArgument):
         await ctx.send(f"Usage problem: {error}")
     elif isinstance(error, (commands.CommandNotFound, commands.NoPrivateMessage, commands.CheckFailure)):
@@ -1120,7 +1207,7 @@ announced = False
 @bot.event
 async def on_ready():
     global announced
-    print(f"Logged in as {bot.user}")
+    print(f"Logged in as {bot.user} - code version {BOT_VERSION}")
     if announced:   # on_ready also fires after reconnects
         return
     announced = True
@@ -1130,7 +1217,7 @@ async def on_ready():
         channel_ids.add(ANNOUNCE_CHANNEL_ID)
     embed = discord.Embed(
         title="\U0001F7E2 Bot is online",
-        description=f"**{bot.user.name}** is active.\nLatency: `{round(bot.latency * 1000)} ms`",
+        description=f"**{bot.user.name}** is active ({BOT_VERSION}).\nLatency: `{round(bot.latency * 1000)} ms`",
         color=OK_COLOR,
         timestamp=discord.utils.utcnow(),
     )
