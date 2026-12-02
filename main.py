@@ -1,50 +1,21 @@
 import os
+import random
 import sqlite3
+import time
 
 import discord
 from discord.ext import commands
 
-try:  # optional: load DISCORD_TOKEN / OWNER_ID from a local .env file
-    from dotenv import load_dotenv
-
-    load_dotenv()
-except ImportError:
-    pass
-
-# ---------- config ----------
 PREFIX = ","
-CURRENCY = "sob"                      # name shown in messages
+CURRENCY = "sob"          # name shown in messages
 DB_PATH = "currency.db"
-
-# Owner identification.
-# Best: set OWNER_ID to the owner's numeric Discord user ID (env var or edit below).
-# Fallback (only used while OWNER_ID is 0): match on the account username.
-_owner = os.environ.get("OWNER_ID", "").strip()   # accepts a numeric ID OR a username
-OWNER_ID = int(_owner) if _owner.isdigit() else 0
-OWNER_USERNAME = _owner if _owner and not _owner.isdigit() else "drinksblood."
 
 intents = discord.Intents.default()
 intents.message_content = True   # enable "Message Content Intent" in the dev portal
 intents.members = True           # enable "Server Members Intent" in the dev portal
 bot = commands.Bot(command_prefix=PREFIX, intents=intents, help_command=None)
 
-
-def is_bot_owner():
-    """Check: only the bot owner (drinksblood.) may run the command."""
-
-    async def predicate(ctx: commands.Context) -> bool:
-        if OWNER_ID:
-            ok = ctx.author.id == OWNER_ID
-        else:
-            ok = ctx.author.name == OWNER_USERNAME
-        if not ok:
-            raise commands.NotOwner("Owner only.")
-        return True
-
-    return commands.check(predicate)
-
-
-# ---------- currency database ----------
+# ---------- database ----------
 db = sqlite3.connect(DB_PATH)
 db.executescript(
     """
@@ -144,7 +115,7 @@ async def on_raw_reaction_remove(payload: discord.RawReactionActionEvent):
         add_balance(payload.guild_id, row[0], -1)
 
 
-# ---------- currency commands ----------
+# ---------- commands ----------
 @bot.group(name="sob", invoke_without_command=True)
 @commands.guild_only()
 async def sob(ctx, member: discord.Member = None):
@@ -155,10 +126,10 @@ async def sob(ctx, member: discord.Member = None):
 
 
 @sob.command(name="give")
-@is_bot_owner()
+@commands.has_permissions(administrator=True)
 @commands.guild_only()
 async def sob_give(ctx, member: discord.Member, amount: int):
-    """Owner only: ,sob give @user amount -> creates currency, takes from nobody"""
+    """Admin only: ,sob give @user amount -> creates currency, takes from nobody"""
     if amount <= 0:
         return await ctx.send("Amount must be above 0.")
     with db:
@@ -166,31 +137,11 @@ async def sob_give(ctx, member: discord.Member, amount: int):
     await ctx.send(f"Gave **{amount}** {CURRENCY} to {member.mention}.")
 
 
-@sob.command(name="remove")
-@is_bot_owner()
-@commands.guild_only()
-async def sob_remove(ctx, member: discord.Member, amount: int = None):
-    """Owner only: ,sob remove @user [amount] -> removes sob (all of it if no amount given)"""
-    current = get_balance(ctx.guild.id, member.id)
-    if current <= 0:
-        return await ctx.send(f"{member.display_name} has no {CURRENCY} to remove.")
-
-    if amount is None:
-        amount = current
-    elif amount <= 0:
-        return await ctx.send("Amount must be above 0.")
-    amount = min(amount, current)
-
-    with db:
-        add_balance(ctx.guild.id, member.id, -amount)
-    await ctx.send(f"Removed **{amount}** {CURRENCY} from {member.mention}.")
-
-
 @sob.command(name="emoji")
-@is_bot_owner()
+@commands.has_permissions(administrator=True)
 @commands.guild_only()
 async def sob_emoji(ctx, emoji: str):
-    """Owner only: ,sob emoji 😭 -> sets the reaction that earns currency"""
+    """Admin only: ,sob emoji 😭 -> sets the reaction that earns currency"""
     with db:
         db.execute(
             "INSERT INTO settings VALUES (?, ?) ON CONFLICT(guild_id) DO UPDATE SET emoji=excluded.emoji",
@@ -243,16 +194,76 @@ async def leaderboard(ctx):
     await ctx.send(embed=embed)
 
 
-# ---------- shared events ----------
+# ---------- match ----------
+RED = discord.Color.from_str("#C8102E")
+TAGLINES = [
+    "Different paths, same destination.",
+    "Opposites attract, chaos follows.",
+    "Written in the stars. Or the RNG.",
+    "Trouble looks good on you two.",
+    "A dangerous kind of chemistry.",
+]
+last_match = {}  # guild_id -> (member_id_1, member_id_2, timestamp)
+
+
+def build_match_embed(a: discord.Member, b: discord.Member) -> discord.Embed:
+    # Same pair always gets the same score
+    rng = random.Random(f"{min(a.id, b.id)}-{max(a.id, b.id)}")
+    score = rng.randint(1, 100)
+    tagline = rng.choice(TAGLINES)
+
+    embed = discord.Embed(
+        title="\u2764\ufe0f Match Results",
+        description=(
+            f"**{a.display_name}** and **{b.display_name}**\n"
+            f"Compatibility: **{score}%**"
+        ),
+        color=RED,
+    )
+    embed.set_author(name=a.display_name, icon_url=a.display_avatar.url)
+    embed.set_thumbnail(url=b.display_avatar.url)
+    embed.add_field(name="\u2726  \u2726  \u2726", value=f"*{tagline}*", inline=False)
+    embed.set_footer(text=f"{a.display_name} \u2764 {b.display_name}")
+    return embed
+
+
+@bot.command(name="findmatch")
+@commands.guild_only()
+async def findmatch(ctx):
+    """,findmatch -> matches two random members"""
+    members = [m for m in ctx.guild.members if not m.bot]
+    if len(members) < 2:
+        return await ctx.send("I need at least 2 members to make a match.")
+
+    a, b = random.sample(members, 2)
+    last_match[ctx.guild.id] = (a.id, b.id, time.time())
+    await ctx.send(embed=build_match_embed(a, b))
+
+
+@bot.command(name="pingmatch")
+@commands.guild_only()
+async def pingmatch(ctx):
+    """,pingmatch -> pings the last matched pair"""
+    data = last_match.get(ctx.guild.id)
+    if not data:
+        return await ctx.send("No match yet. Run `,findmatch` first.")
+    a_id, b_id, _ = data
+    a, b = ctx.guild.get_member(a_id), ctx.guild.get_member(b_id)
+    if not a or not b:
+        return await ctx.send("One of the matched members left the server.")
+    await ctx.send(
+        f"\u2764\ufe0f {a.mention} and {b.mention}, you've been matched!",
+        allowed_mentions=discord.AllowedMentions(users=True),
+    )
+
+
 @bot.event
 async def on_command_error(ctx, error):
-    if isinstance(error, commands.NotOwner):
-        await ctx.send("Only the bot owner can use that.")
-    elif isinstance(error, commands.MissingRequiredArgument):
-        await ctx.send(f"Missing argument: `{error.param.name}`. Check the command usage.")
-    elif isinstance(error, commands.BadArgument):
+    if isinstance(error, commands.MissingPermissions):
+        await ctx.send("Only server admins can use that.")
+    elif isinstance(error, (commands.MissingRequiredArgument, commands.BadArgument)):
         await ctx.send(f"Usage problem: {error}")
-    elif isinstance(error, (commands.CommandNotFound, commands.NoPrivateMessage)):
+    elif isinstance(error, commands.CommandNotFound):
         pass
     else:
         raise error
@@ -266,4 +277,4 @@ async def on_ready():
 token = os.getenv("DISCORD_TOKEN")
 if not token:
     raise RuntimeError("DISCORD_TOKEN is not set")
-bot.run(token)
+bot.run(token.strip())
