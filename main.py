@@ -20,7 +20,7 @@ VIEW_TIMEOUT = 120
 AUTO_REPLIES = {"envy": "envy is a rundi"}       # trigger word -> reply
 AUTO_REPLY_COOLDOWN = 4                          # seconds, per channel
 START_TIME = time.time()
-BOT_VERSION = "v6"                               # shown in ,ping / ,help / startup log
+BOT_VERSION = "v7"                               # shown in ,ping / ,help / startup log
 DEFAULT_SOB_EMOJI = os.getenv("SOB_EMOJI", "\U0001F62D")   # earns sob even before ,sob set
 
 STATS_COLOR = discord.Color.from_str("#4E6A7B")
@@ -824,31 +824,71 @@ def gender_roles(guild):
     return guild.get_role(int(male_id)), guild.get_role(int(female_id))
 
 
-@bot.command(name="setgenderroles")
+GENDER_WORDS = {"male": "male", "m": "male", "boy": "male", "female": "female", "f": "female", "girl": "female"}
+SETGENDER_USAGE = (
+    "Usage: `,setgenderroles male @Role` and `,setgenderroles female @Role`\n"
+    "(or both at once: `,setgenderroles @MaleRole @FemaleRole`)"
+)
+
+
+@bot.command(name="setgenderroles", aliases=["setgender"])
 @is_bot_owner()
 @commands.guild_only()
-async def setgenderroles(ctx, male: discord.Role, female: discord.Role):
-    """Owner only: ,setgenderroles @MaleRole @FemaleRole"""
-    if male == female:
-        return await ctx.send("The male and female roles must be different.")
-    set_setting(ctx.guild.id, "male_role", male.id)
-    set_setting(ctx.guild.id, "female_role", female.id)
-    await ctx.send(
-        f"Gender roles set: male = {male.mention}, female = {female.mention}",
-        allowed_mentions=discord.AllowedMentions.none(),
-    )
+async def setgenderroles(ctx, *, args: str = ""):
+    """Owner only: ,setgenderroles male @Role | ,setgenderroles female @Role | ,setgenderroles @Male @Female"""
+    quiet = discord.AllowedMentions.none()
+    tokens = args.split()
+    if not tokens:
+        return await ctx.send(SETGENDER_USAGE)
+
+    # roles in the order they were typed (role mentions look like <@&123>)
+    roles = [ctx.guild.get_role(int(i)) for i in re.findall(r"<@&(\d+)>", args)]
+    roles = [r for r in roles if r]
+
+    if tokens[0].lower() in GENDER_WORDS:                  # ,setgenderroles male @Role
+        gender = GENDER_WORDS[tokens[0].lower()]
+        other = "female" if gender == "male" else "male"
+        if roles:
+            role = roles[0]
+        else:
+            rest = args.split(None, 1)[1] if len(tokens) > 1 else ""
+            if not rest:
+                return await ctx.send(SETGENDER_USAGE)
+            try:
+                role = await commands.RoleConverter().convert(ctx, rest)
+            except commands.BadArgument:
+                return await ctx.send("I couldn't find that role. Mention it like `@RoleName`.")
+        if get_setting(ctx.guild.id, f"{other}_role") == str(role.id):
+            return await ctx.send(f"That role is already the {other} role. Pick a different one.")
+        set_setting(ctx.guild.id, f"{gender}_role", role.id)
+        msg = f"**{gender.capitalize()}** role set to {role.mention}."
+        if not get_setting(ctx.guild.id, f"{other}_role"):
+            msg += f"\nNow set the {other} one: `,setgenderroles {other} @Role`"
+        return await ctx.send(msg, allowed_mentions=quiet)
+
+    if len(roles) == 2 and roles[0] != roles[1]:           # ,setgenderroles @Male @Female
+        set_setting(ctx.guild.id, "male_role", roles[0].id)
+        set_setting(ctx.guild.id, "female_role", roles[1].id)
+        return await ctx.send(
+            f"Gender roles set: male = {roles[0].mention}, female = {roles[1].mention}",
+            allowed_mentions=quiet,
+        )
+    await ctx.send(SETGENDER_USAGE)
 
 
 @bot.command(name="genderroles")
 @commands.guild_only()
 async def genderroles(ctx):
     """,genderroles -> shows which roles are male / female"""
-    male, female = gender_roles(ctx.guild)
-    if not male or not female:
-        return await ctx.send("Gender roles aren't set up yet. The bot owner needs to run `,setgenderroles @Male @Female`.")
     embed = discord.Embed(title="Gender roles", color=MATCH_COLOR)
-    embed.add_field(name="Male", value=f"{male.mention} \u2014 {len([m for m in male.members if not m.bot])} members")
-    embed.add_field(name="Female", value=f"{female.mention} \u2014 {len([m for m in female.members if not m.bot])} members")
+    for gender in ("male", "female"):
+        role_id = get_setting(ctx.guild.id, f"{gender}_role")
+        role = ctx.guild.get_role(int(role_id)) if role_id else None
+        if role:
+            count = len([m for m in role.members if not m.bot])
+            embed.add_field(name=gender.capitalize(), value=f"{role.mention} \u2014 {count} members")
+        else:
+            embed.add_field(name=gender.capitalize(), value=f"Not set \u2014 `,setgenderroles {gender} @Role`")
     await ctx.send(embed=embed, allowed_mentions=discord.AllowedMentions.none())
 
 
@@ -863,7 +903,7 @@ async def findmatch(ctx, mode: str = None):
     if not male_role or not female_role:
         ctx.command.reset_cooldown(ctx)
         return await ctx.send(
-            "Gender roles aren't set up yet. The bot owner needs to run `,setgenderroles @Male @Female`."
+            "Gender roles aren't set up yet. The bot owner needs to run `,setgenderroles male @Role` and `,setgenderroles female @Role`."
         )
 
     males = [m for m in male_role.members if not m.bot]
@@ -1160,7 +1200,7 @@ async def help_command(ctx):
             "`,currency add <name> <emoji>` \u00B7 `remove` \u00B7 `set` \u00B7 `give` \u00B7 `take`\n"
             "`,command add <name>` \u00B7 `,command remove <name>`\n"
             "`,alias add fm p = findmatch ping` \u00B7 `,alias remove fm p`\n"
-            "`,setgenderroles @Male @Female`\n"
+            "`,setgenderroles male @Role` \u00B7 `,setgenderroles female @Role`\n"
             "`,announce set [#channel]` \u00B7 `,announce off`"
         ),
         inline=False,
