@@ -8,7 +8,13 @@ import time
 
 import discord
 from discord.ext import commands
-from PIL import Image, ImageDraw, ImageFont
+
+try:  # Pillow draws the match image; the bot still runs without it
+    from PIL import Image, ImageDraw, ImageFont
+
+    PIL_OK = True
+except ImportError:
+    PIL_OK = False
 
 PREFIX = ","
 CURRENCY = "sob"                                  # name shown in messages
@@ -17,6 +23,7 @@ STATS_COLOR = discord.Color.from_str("#4E6A7B")
 BOARD_COLOR = discord.Color.from_str("#5865F2")
 MATCH_COLOR = discord.Color.from_str("#5865F2")
 PER_PAGE = 10
+OWNER_ID = 402746365089677322   # Discord user ID of the bot owner
 VIEW_TIMEOUT = 120
 
 TAGLINES = [
@@ -31,6 +38,17 @@ intents = discord.Intents.default()
 intents.message_content = True   # enable "Message Content Intent" in the dev portal
 intents.members = True           # enable "Server Members Intent" in the dev portal
 bot = commands.Bot(command_prefix=PREFIX, intents=intents, help_command=None)
+
+def is_bot_owner():
+    """Check: only the bot owner (OWNER_ID) may run the command."""
+
+    async def predicate(ctx: commands.Context) -> bool:
+        if ctx.author.id != OWNER_ID:
+            raise commands.NotOwner("Owner only.")
+        return True
+
+    return commands.check(predicate)
+
 
 # ---------- database ----------
 db = sqlite3.connect(DB_PATH)
@@ -332,10 +350,10 @@ async def sobs(ctx, member: discord.Member = None):
 
 
 @sob.command(name="give")
-@commands.has_permissions(administrator=True)
+@is_bot_owner()
 @commands.guild_only()
 async def sob_give(ctx, member: discord.Member, amount: int):
-    """Needs Administrator permission: ,sob give @user amount -> creates currency, takes from nobody"""
+    """Owner only: ,sob give @user amount -> creates currency, takes from nobody"""
     if amount <= 0:
         return await ctx.send("Amount must be above 0.")
     with db:
@@ -343,11 +361,29 @@ async def sob_give(ctx, member: discord.Member, amount: int):
     await ctx.send(f"Gave **{amount}** {CURRENCY} to {member.mention}.")
 
 
+@sob.command(name="remove")
+@is_bot_owner()
+@commands.guild_only()
+async def sob_remove(ctx, member: discord.Member, amount: int = None):
+    """Owner only: ,sob remove @user [amount] -> removes sob (all of it if no amount given)"""
+    current = get_balance(ctx.guild.id, member.id)
+    if current <= 0:
+        return await ctx.send(f"{member.display_name} has no {CURRENCY} to remove.")
+    if amount is None:
+        amount = current
+    elif amount <= 0:
+        return await ctx.send("Amount must be above 0.")
+    amount = min(amount, current)
+    with db:
+        add_balance(ctx.guild.id, member.id, -amount)
+    await ctx.send(f"Removed **{amount}** {CURRENCY} from {member.mention}.")
+
+
 @sob.command(name="emoji")
-@commands.has_permissions(administrator=True)
+@is_bot_owner()
 @commands.guild_only()
 async def sob_emoji(ctx, emoji: str):
-    """Needs Administrator permission: ,sob emoji \U0001F62D -> sets the reaction that earns currency"""
+    """Owner only: ,sob emoji \U0001F62D -> sets the reaction that earns currency"""
     with db:
         db.execute(
             "INSERT INTO settings VALUES (?, ?) ON CONFLICT(guild_id) DO UPDATE SET emoji=excluded.emoji",
@@ -495,52 +531,70 @@ async def fetch_avatar(member: discord.Member) -> bytes:
 @commands.guild_only()
 @commands.cooldown(1, 10, commands.BucketType.user)
 async def findmatch(ctx, mode: str = None):
-    """,findmatch -> random match card. ,findmatch ping -> also pings both."""
+    """,findmatch -> matches YOU with a random member. ,findmatch ping -> pings you both."""
     ping = (mode or "").lower() == "ping"
 
-    members = [m for m in ctx.guild.members if not m.bot]
-    if len(members) < 2:
+    others = [m for m in ctx.guild.members if not m.bot and m.id != ctx.author.id]
+    if not others:
         ctx.command.reset_cooldown(ctx)
         return await ctx.send("I need at least 2 members to make a match.")
 
     loading = await ctx.send(
         embed=discord.Embed(description="\u2726 finding the best match for you \u2726", color=MATCH_COLOR)
     )
-    a, b = random.sample(members, 2)
+    a, b = ctx.author, random.choice(others)  # you + a random member
 
     # Same pair always gets the same score and tagline
     rng = random.Random(f"{min(a.id, b.id)}-{max(a.id, b.id)}")
     score = rng.randint(1, 100)
     tagline = rng.choice(TAGLINES)
 
-    try:
-        avatar_a, avatar_b = await asyncio.gather(fetch_avatar(a), fetch_avatar(b))
-        png = await asyncio.to_thread(
-            render_match_card, a.display_name, b.display_name, avatar_a, avatar_b, score, tagline
-        )
-    except Exception as exc:  # network / image problems
-        print(f"findmatch failed: {exc!r}")
-        return await loading.edit(content="Couldn't build the match card, try again.", embed=None)
+    png = None
+    if PIL_OK:
+        try:
+            avatar_a, avatar_b = await asyncio.gather(fetch_avatar(a), fetch_avatar(b))
+            png = await asyncio.to_thread(
+                render_match_card, a.display_name, b.display_name, avatar_a, avatar_b, score, tagline
+            )
+        except Exception as exc:  # network / image problems -> fall back to a plain embed
+            print(f"match image failed: {exc!r}")
 
     await asyncio.sleep(1)
-    file = discord.File(io.BytesIO(png), filename="match.png")
+    if png:
+        file = discord.File(io.BytesIO(png), filename="match.png")
+        embed = None
+    else:
+        file = None
+        embed = discord.Embed(
+            title="\u2764\ufe0f Match Results",
+            description=(
+                f"**{a.display_name}** and **{b.display_name}**\n"
+                f"Compatibility: **{score}%**"
+            ),
+            color=discord.Color.from_str("#C8102E"),
+        )
+        embed.set_author(name=a.display_name, icon_url=a.display_avatar.url)
+        embed.set_thumbnail(url=b.display_avatar.url)
+        embed.add_field(name="\u2726  \u2726  \u2726", value=f"*{tagline}*", inline=False)
+
     if ping:
         # a fresh message so the mentions actually notify
         try:
             await loading.delete()
         except discord.HTTPException:
             pass
+        kwargs = {"file": file} if file else {"embed": embed}
         await ctx.send(
             f"{a.mention} \u2764\ufe0f {b.mention}",
-            file=file,
             allowed_mentions=discord.AllowedMentions(users=True),
+            **kwargs,
         )
     else:
-        await loading.edit(
-            content="\u2764\ufe0f **Match Found!**",
-            embed=None,
-            attachments=[file],
-        )
+        content = "\u2764\ufe0f **Match Found!**"
+        if file:
+            await loading.edit(content=content, embed=None, attachments=[file])
+        else:
+            await loading.edit(content=content, embed=embed)
 
 
 # ---------- events ----------
@@ -548,8 +602,10 @@ async def findmatch(ctx, mode: str = None):
 async def on_command_error(ctx, error):
     if isinstance(error, commands.CommandOnCooldown):
         await ctx.send(f"\u23F3 Wait **{math.ceil(error.retry_after)}s** before using this again.")
+    elif isinstance(error, commands.NotOwner):
+        await ctx.send("Only the bot owner can use that.")
     elif isinstance(error, commands.MissingPermissions):
-        await ctx.send("You need the **Administrator** permission to use that.")
+        await ctx.send("You don't have permission to use that.")
     elif isinstance(error, commands.MissingRequiredArgument):
         await ctx.send(f"Missing argument: `{error.param.name}`.")
     elif isinstance(error, commands.BadArgument):
