@@ -129,7 +129,7 @@ async def sob(ctx, member: discord.Member = None):
 @commands.has_permissions(administrator=True)
 @commands.guild_only()
 async def sob_give(ctx, member: discord.Member, amount: int):
-    """Admin only: ,sob give @user amount -> creates currency, takes from nobody"""
+    """Needs Administrator permission: ,sob give @user amount -> creates currency, takes from nobody"""
     if amount <= 0:
         return await ctx.send("Amount must be above 0.")
     with db:
@@ -141,7 +141,7 @@ async def sob_give(ctx, member: discord.Member, amount: int):
 @commands.has_permissions(administrator=True)
 @commands.guild_only()
 async def sob_emoji(ctx, emoji: str):
-    """Admin only: ,sob emoji 😭 -> sets the reaction that earns currency"""
+    """Needs Administrator permission: ,sob emoji 😭 -> sets the reaction that earns currency"""
     with db:
         db.execute(
             "INSERT INTO settings VALUES (?, ?) ON CONFLICT(guild_id) DO UPDATE SET emoji=excluded.emoji",
@@ -260,7 +260,7 @@ async def pingmatch(ctx):
 @bot.event
 async def on_command_error(ctx, error):
     if isinstance(error, commands.MissingPermissions):
-        await ctx.send("Only server admins can use that.")
+        await ctx.send("You need the **Administrator** permission to use that.")
     elif isinstance(error, (commands.MissingRequiredArgument, commands.BadArgument)):
         await ctx.send(f"Usage problem: {error}")
     elif isinstance(error, commands.CommandNotFound):
