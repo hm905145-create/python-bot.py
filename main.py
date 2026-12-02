@@ -263,12 +263,6 @@ async def on_ready():
     print(f"Logged in as {bot.user}")
 
 
-bot.run(os.environ["DISCORD_TOKEN"])
-
-
-
-bot.run(os.environ["DISCORD_TOKEN"])
-import os
 token = os.getenv("DISCORD_TOKEN")
 if not token:
     raise RuntimeError("DISCORD_TOKEN is not set")
