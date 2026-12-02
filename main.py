@@ -1,5 +1,4 @@
 import asyncio
-import io
 import math
 import os
 import random
@@ -8,13 +7,6 @@ import time
 
 import discord
 from discord.ext import commands
-
-try:  # Pillow draws the match image; the bot still runs without it
-    from PIL import Image, ImageDraw, ImageFont
-
-    PIL_OK = True
-except ImportError:
-    PIL_OK = False
 
 PREFIX = ","
 CURRENCY = "sob"                                  # name shown in messages
@@ -418,113 +410,22 @@ async def leaderboard(ctx):
 
 
 # ---------- findmatch ----------
-# ---- matchcard start
-CARD_W, CARD_H = 900, 560
-PINK = (255, 45, 120)
 
 
-def _font(size, bold=False):
-    names = ("DejaVuSans-Bold.ttf", "DejaVuSans.ttf") if bold else ("DejaVuSans.ttf",)
-    for name in names:
-        for folder in ("", "/usr/share/fonts/truetype/dejavu/"):
-            try:
-                return ImageFont.truetype(folder + name, size)
-            except OSError:
-                pass
-    try:  # Pillow >= 10.1 ships a scalable built-in font
-        return ImageFont.load_default(size=size)
-    except TypeError:
-        return ImageFont.load_default()
-
-
-def _heart(draw, cx, cy, size, fill):
-    pts = []
-    for i in range(120):
-        t = 2 * math.pi * i / 120
-        x = 16 * math.sin(t) ** 3
-        y = 13 * math.cos(t) - 5 * math.cos(2 * t) - 2 * math.cos(3 * t) - math.cos(4 * t)
-        pts.append((cx + x * size / 34, cy - y * size / 34))
-    draw.polygon(pts, fill=fill)
-
-
-def _circle_avatar(raw, d):
-    im = Image.open(io.BytesIO(raw)).convert("RGBA").resize((d, d), Image.LANCZOS)
-    big = Image.new("L", (d * 4, d * 4), 0)
-    ImageDraw.Draw(big).ellipse((0, 0, d * 4 - 1, d * 4 - 1), fill=255)
-    mask = big.resize((d, d), Image.LANCZOS)
-    out = Image.new("RGBA", (d, d), (0, 0, 0, 0))
-    out.paste(im, (0, 0), mask)
-    return out
-
-
-def _short(name, n=18):
-    return name if len(name) <= n else name[: n - 1] + "\u2026"
-
-
-def _centered(draw, cx, y, text, font, fill):
-    w = draw.textlength(text, font=font)
-    draw.text((cx - w / 2, y), text, font=font, fill=fill)
-    return w
-
-
-def render_match_card(name_a, name_b, avatar_a, avatar_b, score, tagline):
-    """Returns PNG bytes of the 'Match Results' card."""
-    bg = Image.new("RGB", (CARD_W, CARD_H))
-    g = ImageDraw.Draw(bg)
-    for x in range(CARD_W):  # dark purple horizontal gradient
-        t = x / (CARD_W - 1)
-        g.line([(x, 0), (x, CARD_H)], fill=(int(20 + 40 * t), int(10 + 8 * t), int(34 + 48 * t)))
-
-    img = Image.new("RGBA", (CARD_W, CARD_H), (0, 0, 0, 0))
-    img.paste(bg, (0, 0))
-    d = ImageDraw.Draw(img)
-
-    # outer glow border
-    d.rounded_rectangle((6, 6, CARD_W - 7, CARD_H - 7), radius=34, outline=(150, 30, 100), width=4)
-
-    # header
-    _heart(d, 62, 58, 38, PINK)
-    d.text((92, 30), "Match Results", font=_font(40, True), fill=(255, 255, 255))
-    f_small = _font(24)
-    d.text((42, 92), f"{_short(name_a)} and {_short(name_b)}", font=f_small, fill=(235, 235, 245))
-    label = "Compatibility: "
-    d.text((42, 128), label, font=f_small, fill=(235, 235, 245))
-    d.text((42 + d.textlength(label, font=f_small), 128), f"{score}%", font=_font(24, True), fill=PINK)
-
-    # inner panel
-    d.rounded_rectangle((40, 178, CARD_W - 41, CARD_H - 40), radius=30, fill=(13, 7, 25), outline=(125, 28, 92), width=3)
-
-    size = 190
-    cy = 318
-    for cx, raw in ((250, avatar_a), (650, avatar_b)):
-        d.ellipse((cx - size // 2 - 6, cy - size // 2 - 6, cx + size // 2 + 6, cy + size // 2 + 6), fill=(245, 245, 250))
-        av = _circle_avatar(raw, size)
-        img.paste(av, (cx - size // 2, cy - size // 2), av)
-
-    _heart(d, 450, cy, 96, PINK)
-
-    # names with small dots
-    f_name = _font(22, True)
-    for cx, name in ((250, name_a), (650, name_b)):
-        text = _short(name, 16)
-        w = _centered(d, cx, 436, text, f_name, (255, 255, 255))
-        for dx in (-w / 2 - 14, w / 2 + 14):
-            d.ellipse((cx + dx - 3, 449, cx + dx + 3, 455), fill=PINK)
-
-    # tagline
-    f_tag = _font(20)
-    w = _centered(d, CARD_W / 2, 486, tagline, f_tag, (225, 225, 235))
-    for dx in (-w / 2 - 16, w / 2 + 16):
-        d.ellipse((CARD_W / 2 + dx - 3, 497, CARD_W / 2 + dx + 3, 503), fill=PINK)
-
-    out = io.BytesIO()
-    img.convert("RGB").save(out, format="PNG")
-    return out.getvalue()
-# ---- matchcard end
-
-
-async def fetch_avatar(member: discord.Member) -> bytes:
-    return await member.display_avatar.replace(format="png", size=256).read()
+def build_match_embed(a: discord.Member, b: discord.Member, score: int, tagline: str) -> discord.Embed:
+    embed = discord.Embed(
+        title="\u2764\ufe0f Match Results",
+        description=(
+            f"**{a.display_name}** and **{b.display_name}**\n"
+            f"Compatibility: **{score}%**"
+        ),
+        color=discord.Color.from_str("#C8102E"),
+    )
+    embed.set_author(name=a.display_name, icon_url=a.display_avatar.url)
+    embed.set_thumbnail(url=b.display_avatar.url)
+    embed.add_field(name="\u2726  \u2726  \u2726", value=f"*{tagline}*", inline=False)
+    embed.set_footer(text=f"{a.display_name} \u2764 {b.display_name}")
+    return embed
 
 
 @bot.command(name="findmatch")
@@ -548,53 +449,22 @@ async def findmatch(ctx, mode: str = None):
     rng = random.Random(f"{min(a.id, b.id)}-{max(a.id, b.id)}")
     score = rng.randint(1, 100)
     tagline = rng.choice(TAGLINES)
-
-    png = None
-    if PIL_OK:
-        try:
-            avatar_a, avatar_b = await asyncio.gather(fetch_avatar(a), fetch_avatar(b))
-            png = await asyncio.to_thread(
-                render_match_card, a.display_name, b.display_name, avatar_a, avatar_b, score, tagline
-            )
-        except Exception as exc:  # network / image problems -> fall back to a plain embed
-            print(f"match image failed: {exc!r}")
+    embed = build_match_embed(a, b, score, tagline)
 
     await asyncio.sleep(1)
-    if png:
-        file = discord.File(io.BytesIO(png), filename="match.png")
-        embed = None
-    else:
-        file = None
-        embed = discord.Embed(
-            title="\u2764\ufe0f Match Results",
-            description=(
-                f"**{a.display_name}** and **{b.display_name}**\n"
-                f"Compatibility: **{score}%**"
-            ),
-            color=discord.Color.from_str("#C8102E"),
-        )
-        embed.set_author(name=a.display_name, icon_url=a.display_avatar.url)
-        embed.set_thumbnail(url=b.display_avatar.url)
-        embed.add_field(name="\u2726  \u2726  \u2726", value=f"*{tagline}*", inline=False)
-
     if ping:
         # a fresh message so the mentions actually notify
         try:
             await loading.delete()
         except discord.HTTPException:
             pass
-        kwargs = {"file": file} if file else {"embed": embed}
         await ctx.send(
             f"{a.mention} \u2764\ufe0f {b.mention}",
+            embed=embed,
             allowed_mentions=discord.AllowedMentions(users=True),
-            **kwargs,
         )
     else:
-        content = "\u2764\ufe0f **Match Found!**"
-        if file:
-            await loading.edit(content=content, embed=None, attachments=[file])
-        else:
-            await loading.edit(content=content, embed=embed)
+        await loading.edit(content="\u2764\ufe0f **Match Found!**", embed=embed)
 
 
 # ---------- events ----------
