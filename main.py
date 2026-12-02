@@ -20,7 +20,7 @@ VIEW_TIMEOUT = 120
 AUTO_REPLIES = {"envy": "envy is a rundi"}       # trigger word -> reply
 AUTO_REPLY_COOLDOWN = 4                          # seconds, per channel
 START_TIME = time.time()
-BOT_VERSION = "v4"                               # shown in ,ping / ,help / startup log
+BOT_VERSION = "v5"                               # shown in ,ping / ,help / startup log
 DEFAULT_SOB_EMOJI = os.getenv("SOB_EMOJI", "\U0001F62D")   # earns sob even before ,sob set
 
 STATS_COLOR = discord.Color.from_str("#4E6A7B")
@@ -307,12 +307,18 @@ def spawn(coro):
 @bot.event
 async def on_raw_reaction_add(payload: discord.RawReactionActionEvent):
     try:
-        if payload.guild_id is None or (payload.member and payload.member.bot):
+        if payload.guild_id is None:
             return
         currency = currency_for_emoji(payload.guild_id, str(payload.emoji))
         if currency is None:
             return
         rstats["seen"] += 1
+
+        reactor_is_bot = bool(payload.member and payload.member.bot) or (
+            bot.user is not None and payload.user_id == bot.user.id
+        )
+        if reactor_is_bot and get_setting(payload.guild_id, "bot_react", "on") != "on":
+            return note("ignored: a bot reacted and bot reactions are off (turn on with ,sob bots on)")
 
         info = msg_authors.get(payload.message_id)
         if info is None:
@@ -600,6 +606,18 @@ async def sob_self(ctx, state: str = None):
     await ctx.send(f"Reacting to your own messages now {'counts' if state.lower() == 'on' else 'does not count'}.")
 
 
+@sob.command(name="bots")
+@is_bot_owner()
+@commands.guild_only()
+async def sob_bots(ctx, state: str = None):
+    """Owner only: ,sob bots on|off -> do reactions made BY bots (like this bot) count?"""
+    if (state or "").lower() not in ("on", "off"):
+        now = get_setting(ctx.guild.id, "bot_react", "on")
+        return await ctx.send(f"Bot reactions are **{now}**. Use `,sob bots on` or `,sob bots off`.")
+    set_setting(ctx.guild.id, "bot_react", state.lower())
+    await ctx.send(f"Reactions made by bots now {'count' if state.lower() == 'on' else 'do not count'}.")
+
+
 @sob.command(name="debug")
 @is_bot_owner()
 @commands.guild_only()
@@ -626,6 +644,7 @@ async def sob_debug(ctx):
         inline=False,
     )
     embed.add_field(name="Reacting to your own message counts", value=get_setting(gid, "self_react", "off"))
+    embed.add_field(name="Bot reactions count", value=get_setting(gid, "bot_react", "on"))
     embed.add_field(name="Matching reactions seen", value=str(rstats["seen"]))
     embed.add_field(name="Counted", value=str(rstats["counted"]))
     embed.add_field(name="Last reaction result", value=rstats["last"], inline=False)
@@ -1070,7 +1089,7 @@ async def help_command(ctx):
         name="Owner only",
         value=(
             "`,sob set <emoji>` \u00B7 `,sob give @user n` \u00B7 `,sob remove @user [n]`\n"
-            "`,sob self on|off` \u00B7 `,sob debug`\n"
+            "`,sob self on|off` \u00B7 `,sob bots on|off` \u00B7 `,sob debug`\n"
             "`,currency add <name> <emoji>` \u00B7 `remove` \u00B7 `set` \u00B7 `give` \u00B7 `take`\n"
             "`,command add <name>` \u00B7 `,command remove <name>`\n"
             "`,alias add fm p = findmatch ping` \u00B7 `,alias remove fm p`\n"
