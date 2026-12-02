@@ -19,8 +19,9 @@ DB_PATH = "currency.db"
 # Owner identification.
 # Best: set OWNER_ID to the owner's numeric Discord user ID (env var or edit below).
 # Fallback (only used while OWNER_ID is 0): match on the account username.
-OWNER_ID = int(os.environ.get("OWNER_ID", "0"))
-OWNER_USERNAME = "drinksblood."
+_owner = os.environ.get("OWNER_ID", "").strip()   # accepts a numeric ID OR a username
+OWNER_ID = int(_owner) if _owner.isdigit() else 0
+OWNER_USERNAME = _owner if _owner and not _owner.isdigit() else "drinksblood."
 
 intents = discord.Intents.default()
 intents.message_content = True   # enable "Message Content Intent" in the dev portal
@@ -260,6 +261,10 @@ async def on_command_error(ctx, error):
 @bot.event
 async def on_ready():
     print(f"Logged in as {bot.user}")
+
+
+bot.run(os.environ["DISCORD_TOKEN"])
+
 
 
 bot.run(os.environ["DISCORD_TOKEN"])
