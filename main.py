@@ -263,3 +263,8 @@ async def on_ready():
 
 
 bot.run(os.environ["DISCORD_TOKEN"])
+import os
+token = os.getenv("DISCORD_TOKEN")
+if not token:
+    raise RuntimeError("DISCORD_TOKEN is not set")
+bot.run(token)
