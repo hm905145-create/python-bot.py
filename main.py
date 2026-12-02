@@ -20,7 +20,7 @@ VIEW_TIMEOUT = 120
 AUTO_REPLIES = {"envy": "envy is a rundi"}       # trigger word -> reply
 AUTO_REPLY_COOLDOWN = 4                          # seconds, per channel
 START_TIME = time.time()
-BOT_VERSION = "v5"                               # shown in ,ping / ,help / startup log
+BOT_VERSION = "v6"                               # shown in ,ping / ,help / startup log
 DEFAULT_SOB_EMOJI = os.getenv("SOB_EMOJI", "\U0001F62D")   # earns sob even before ,sob set
 
 STATS_COLOR = discord.Color.from_str("#4E6A7B")
@@ -815,21 +815,84 @@ def build_match_embed(a, b, score, tagline):
     return embed
 
 
+def gender_roles(guild):
+    """(male_role, female_role) or (None, None) if not set up / deleted."""
+    male_id = get_setting(guild.id, "male_role")
+    female_id = get_setting(guild.id, "female_role")
+    if not male_id or not female_id:
+        return None, None
+    return guild.get_role(int(male_id)), guild.get_role(int(female_id))
+
+
+@bot.command(name="setgenderroles")
+@is_bot_owner()
+@commands.guild_only()
+async def setgenderroles(ctx, male: discord.Role, female: discord.Role):
+    """Owner only: ,setgenderroles @MaleRole @FemaleRole"""
+    if male == female:
+        return await ctx.send("The male and female roles must be different.")
+    set_setting(ctx.guild.id, "male_role", male.id)
+    set_setting(ctx.guild.id, "female_role", female.id)
+    await ctx.send(
+        f"Gender roles set: male = {male.mention}, female = {female.mention}",
+        allowed_mentions=discord.AllowedMentions.none(),
+    )
+
+
+@bot.command(name="genderroles")
+@commands.guild_only()
+async def genderroles(ctx):
+    """,genderroles -> shows which roles are male / female"""
+    male, female = gender_roles(ctx.guild)
+    if not male or not female:
+        return await ctx.send("Gender roles aren't set up yet. The bot owner needs to run `,setgenderroles @Male @Female`.")
+    embed = discord.Embed(title="Gender roles", color=MATCH_COLOR)
+    embed.add_field(name="Male", value=f"{male.mention} \u2014 {len([m for m in male.members if not m.bot])} members")
+    embed.add_field(name="Female", value=f"{female.mention} \u2014 {len([m for m in female.members if not m.bot])} members")
+    await ctx.send(embed=embed, allowed_mentions=discord.AllowedMentions.none())
+
+
 @bot.command(name="findmatch")
 @commands.guild_only()
 @commands.cooldown(1, 10, commands.BucketType.user)
 async def findmatch(ctx, mode: str = None):
-    """,findmatch -> matches YOU with a random member. ,findmatch ping -> pings you both."""
+    """,findmatch -> males are matched with females and females with males. ,findmatch ping -> pings you both."""
     ping = (mode or "").lower() in ("ping", "p")
-    others = [m for m in ctx.guild.members if not m.bot and m.id != ctx.author.id]
-    if not others:
+
+    male_role, female_role = gender_roles(ctx.guild)
+    if not male_role or not female_role:
         ctx.command.reset_cooldown(ctx)
-        return await ctx.send("I need at least 2 members to make a match.")
+        return await ctx.send(
+            "Gender roles aren't set up yet. The bot owner needs to run `,setgenderroles @Male @Female`."
+        )
+
+    males = [m for m in male_role.members if not m.bot]
+    females = [m for m in female_role.members if not m.bot]
+    author_male = male_role in ctx.author.roles
+    author_female = female_role in ctx.author.roles
+
+    if author_male and not author_female:        # male -> random female
+        pool = [m for m in females if m.id != ctx.author.id]
+        a, b = ctx.author, (random.choice(pool) if pool else None)
+        wanted = "female"
+    elif author_female and not author_male:      # female -> random male
+        pool = [m for m in males if m.id != ctx.author.id]
+        a, b = ctx.author, (random.choice(pool) if pool else None)
+        wanted = "male"
+    else:                                        # no gender role: random male + random female
+        pool_m = [m for m in males if m.id != ctx.author.id]
+        pool_f = [m for m in females if m.id != ctx.author.id]
+        a = random.choice(pool_m) if pool_m else None
+        b = random.choice(pool_f) if pool_f else None
+        wanted = "male and female"
+
+    if a is None or b is None:
+        ctx.command.reset_cooldown(ctx)
+        return await ctx.send(f"I couldn't find any {wanted} members to match.")
 
     loading = await ctx.send(
         embed=discord.Embed(description="\u2726 finding the best match for you \u2726", color=MATCH_COLOR)
     )
-    a, b = ctx.author, random.choice(others)
     rng = random.Random(f"{min(a.id, b.id)}-{max(a.id, b.id)}")   # same pair = same score
     score = rng.randint(1, 100)
     embed = build_match_embed(a, b, score, rng.choice(TAGLINES))
@@ -1059,7 +1122,11 @@ async def help_command(ctx):
             money.append(f"`,{name}s [@user]` \u00B7 `,{name}lb` \u2014 the {name} currency")
     embed.add_field(name="Currency", value="\n".join(money)[:1000], inline=False)
 
-    fun = ["`,findmatch` \u2014 match with a random member", "`,findmatch ping` \u2014 and ping you both"]
+    fun = [
+        "`,findmatch` \u2014 males get matched with females, females with males",
+        "`,findmatch ping` \u2014 and ping you both",
+        "`,genderroles` \u2014 shows the male / female roles",
+    ]
     custom = db.execute("SELECT name FROM rate_commands WHERE guild_id=?", (gid,)).fetchall()
     if custom:
         fun.append("Meters: " + ", ".join(f"`,{n}`" for (n,) in custom) + " (add `@user` to rate someone)")
@@ -1093,6 +1160,7 @@ async def help_command(ctx):
             "`,currency add <name> <emoji>` \u00B7 `remove` \u00B7 `set` \u00B7 `give` \u00B7 `take`\n"
             "`,command add <name>` \u00B7 `,command remove <name>`\n"
             "`,alias add fm p = findmatch ping` \u00B7 `,alias remove fm p`\n"
+            "`,setgenderroles @Male @Female`\n"
             "`,announce set [#channel]` \u00B7 `,announce off`"
         ),
         inline=False,
