@@ -19,7 +19,7 @@ DEFAULT_CURRENCY = "sob"
 PER_PAGE = 10
 VIEW_TIMEOUT = 120
 START_TIME = time.time()
-BOT_VERSION = "v8"                               # shown in ,ping / ,help / startup log
+BOT_VERSION = "v9"                               # shown in ,ping / ,help / startup log
 DEFAULT_SOB_EMOJI = os.getenv("SOB_EMOJI", "😭")  # earns sob even before ,sob set
 
 # automatic backups: the bot stores its database in a private Discord channel and
@@ -59,43 +59,6 @@ TAGLINES = [
     "A dangerous kind of chemistry.",
     "Two problems, one solution.",
     "This could be the start of something loud.",
-]
-
-CLOWN_JOKES = [
-    "{name} replies \"lol\" to a whole paragraph and calls it communication.",
-    "{name} says \"I'll be there in 5 minutes\" from the comfort of their bed.",
-    "{name} types \"wait\" and then disappears for three business days.",
-    "{name} reacts 😭 to everything and calls it emotional range.",
-    "{name} finished the group project by saying \"looks good to me\".",
-    "{name} has 47 tabs open and none of them are what they need.",
-    "{name} checks the fridge, finds nothing, and checks again in ten minutes like the food will respawn.",
-    "{name} said \"last game\" nine games ago.",
-    "{name} has main character energy and side quest results.",
-    "{name} screenshots things \"to look at later\" and has never looked at later.",
-    "{name} left the group chat on read so hard it echoed.",
-    "{name} says \"I'm not tired\" while yawning in 4K.",
-    "{name}'s Wi-Fi only breaks when they're losing.",
-    "{name} types a long reply, deletes it, and sends \"k\".",
-    "{name} set 12 alarms and is still asleep at noon.",
-    "{name} is 90% vibes and 10% buffering.",
-    "{name} said \"I'm going to sleep early\" at 3 AM. Again.",
-    "{name} has the attention span of a notification.",
-    "{name} gets lost in a hallway and blames the map.",
-    "{name} is proof that ctrl+z doesn't work on conversations.",
-    "{name} started an argument and left to get popcorn.",
-    "{name} brought a plan to the chat and left with a snack instead.",
-    "{name} has {sobs} sobs and still found something to complain about.",
-    "{name} claims to be \"almost done\" with things they haven't started.",
-    "{name} would lose a staring contest to a loading screen.",
-    "{name} nods confidently in meetings they weren't listening to.",
-    "{name} reads the rules, ignores the rules, and then asks about the rules.",
-    "{name} says \"trust me\" right before every bad idea.",
-    "{name} has a 100% success rate at opening the fridge and closing it empty-handed.",
-    "{name} pressed \"remind me later\" so many times the phone gave up.",
-    "{name} calls it \"research\" when it's just 4 hours of videos.",
-    "{name} bought a planner and used it as a coaster.",
-    "{name} is the reason the group chat has a mute button.",
-    "With {sobs} sobs in the bank, {name} is basically a crying millionaire.",
 ]
 
 # ====================== bot (kept light) ======================
@@ -380,7 +343,7 @@ def load_marks_cache():
 marks_cache = {}
 load_marks_cache()
 msg_authors = {}      # message_id -> (author_id, is_bot): lets reactions count without an API call
-last_active = {}      # (guild_id, user_id) -> last message time (used by findmatch / clown)
+last_active = {}      # (guild_id, user_id) -> last message time (used by findmatch)
 recent_matches = {}   # (guild_id, user_id) -> last few partners
 background = set()
 rstats = {"seen": 0, "counted": 0, "last": "nothing yet"}   # for ,sob debug
@@ -1292,34 +1255,6 @@ async def findmatch(ctx, mode: str = None):
         view.message = loading
 
 
-# ====================== clown ======================
-def random_member(guild):
-    pool = [m for m in guild.members if not m.bot]
-    if not pool:
-        return None
-    now = time.time()
-    weights = [3 if (last_active.get((guild.id, m.id)) or 0) > now - 3 * 86400 else 1 for m in pool]
-    return random.choices(pool, weights=weights, k=1)[0]
-
-
-@bot.command(name="clown")
-@commands.guild_only()
-@commands.cooldown(1, 5, commands.BucketType.user)
-async def clown(ctx, member: discord.Member = None):
-    """,clown [@user] -> a random joke about someone (random person if you don't pick)"""
-    target = member or random_member(ctx.guild)
-    if target is None:
-        return await say(ctx, "Nobody to clown on.")
-    sobs_now = get_balance(ctx.guild.id, DEFAULT_CURRENCY, target.id)
-    joke = random.choice(CLOWN_JOKES).format(name=f"**{target.display_name}**", sobs=sobs_now)
-    level = random.randint(1, 100)
-    embed = emb(joke, title="🤡 Clown report", color=GREY)
-    embed.add_field(name="Clown level", value=f"`{make_bar(level)}` {level}%", inline=False)
-    embed.set_thumbnail(url=target.display_avatar.url)
-    embed.set_footer(text=f"Requested by {ctx.author.name}", icon_url=ctx.author.display_avatar.url)
-    await ctx.send(embed=embed)
-
-
 # ====================== custom meter commands (,command add randi) ======================
 async def run_rate(ctx, name):
     member = await parse_member(ctx)
@@ -1583,10 +1518,10 @@ def help_categories(gid):
         ("`,genderroles`", "shows the male / female roles"),
     ])
 
-    fun = [("`,clown [@user]`", "a random joke about someone (random person if you don't pick)")]
-    for (n,) in db.execute("SELECT name FROM rate_commands WHERE guild_id=?", (gid,)).fetchall():
-        fun.append((f"`,{n} [@user]`", f"how {n} you are"))
-    cats["Fun"] = ("🤡", fun)
+    fun = [(f"`,{n} [@user]`", f"how {n} you are")
+           for (n,) in db.execute("SELECT name FROM rate_commands WHERE guild_id=?", (gid,)).fetchall()]
+    if fun:
+        cats["Meters"] = ("📊", fun)
 
     cats["Marking"] = ("📌", [
         ("`,mark @user <emoji>`", "the bot reacts to their messages (needs Manage Roles)"),
