@@ -3,6 +3,7 @@ import math
 import os
 import random
 import re
+import signal
 import sqlite3
 import tempfile
 import time
@@ -10,6 +11,13 @@ import traceback
 
 import discord
 from discord.ext import commands, tasks
+
+try:  # big maintained word list (includes slurs); the bot still runs without it
+    from better_profanity import profanity as _profanity
+
+    _profanity.load_censor_words()
+except Exception:
+    _profanity = None
 
 # ====================== config ======================
 PREFIX = ","
@@ -19,14 +27,16 @@ DEFAULT_CURRENCY = "sob"
 PER_PAGE = 10
 VIEW_TIMEOUT = 120
 START_TIME = time.time()
-BOT_VERSION = "v9"                               # shown in ,ping / ,help / startup log
+BOT_VERSION = "v10"                               # shown in ,ping / ,help / startup log
 DEFAULT_SOB_EMOJI = os.getenv("SOB_EMOJI", "😭")  # earns sob even before ,sob set
 
 # automatic backups: the bot stores its database in a private Discord channel and
 # restores it on start, so redeploys no longer wipe balances / commands / settings
 BACKUP_CHANNEL_NAME = "bot-backup"
 BACKUP_FILENAME = "bot-backup.db"
-KEEP_BACKUPS = 3
+KEEP_BACKUPS = 10
+MIN_BACKUP_GAP = 30       # seconds between automatic backups
+BAD_REACTION = "⁉️"       # the bot reacts with this to bad words
 
 # steal defaults (owner can change with ,setsteal)
 STEAL_MIN, STEAL_MAX, STEAL_COOLDOWN = 0, 5, 3600
@@ -71,13 +81,24 @@ bot = commands.Bot(
     help_command=None,
     case_insensitive=True,
     max_messages=None,           # no message cache = less memory
+    activity=discord.Activity(type=discord.ActivityType.watching, name="the void 🖤"),
     allowed_mentions=discord.AllowedMentions(everyone=False, roles=False, users=True),
 )
 
 
+_KEEP = re.compile(r"(`[^`]*`|<[^>]+>|https?://\S+)")
+
+
+def goth(text):
+    """lowercase everything except code spans, <mentions/timestamps/emojis> and links."""
+    if not text:
+        return text
+    return "".join(p if _KEEP.fullmatch(p) else p.lower() for p in _KEEP.split(text))
+
+
 def emb(text=None, *, title=None, color=None):
     """Every message the bot sends is an embed in the black/grey theme."""
-    return discord.Embed(title=title, description=text, color=color or BLACK)
+    return discord.Embed(title=goth(title), description=goth(text), color=color or BLACK)
 
 
 async def say(ctx, text, *, title=None, color=None):
@@ -85,14 +106,33 @@ async def say(ctx, text, *, title=None, color=None):
 
 
 def is_bot_owner():
-    """Only the bot owner (OWNER_ID) may run the command."""
+    """The owner always; whitelisted people only for the commands the owner allowed (,whitelist)."""
+
+    async def predicate(ctx):
+        if ctx.author.id == OWNER_ID:
+            return True
+        if ctx.guild and is_whitelisted(ctx.guild.id, ctx.author.id, ctx.command.qualified_name):
+            return True
+        raise commands.NotOwner("Owner only.")
+
+    predicate.owner_only = True
+    return commands.check(predicate)
+
+
+def strict_owner():
+    """Only the owner, never whitelistable (used for ,whitelist itself)."""
 
     async def predicate(ctx):
         if ctx.author.id != OWNER_ID:
             raise commands.NotOwner("Owner only.")
         return True
 
+    predicate.owner_only = True
     return commands.check(predicate)
+
+
+def is_owner_cmd(cmd):
+    return any(getattr(chk, "owner_only", False) for chk in cmd.checks)
 
 
 def can_mark():
@@ -150,6 +190,10 @@ CREATE TABLE IF NOT EXISTS guild_settings (
     guild_id INTEGER, key TEXT, value TEXT, PRIMARY KEY (guild_id, key));
 CREATE TABLE IF NOT EXISTS steal_cd (
     guild_id INTEGER, user_id INTEGER, ts INTEGER, PRIMARY KEY (guild_id, user_id));
+CREATE TABLE IF NOT EXISTS whitelist (
+    guild_id INTEGER, user_id INTEGER, command TEXT, PRIMARY KEY (guild_id, user_id, command));
+CREATE TABLE IF NOT EXISTS badwords (
+    guild_id INTEGER, word TEXT, PRIMARY KEY (guild_id, word));
 """
 
 BUILTIN_ALIASES = {"set steal": "setsteal", "set gender": "setgenderroles"}
@@ -188,7 +232,7 @@ migrate_old()
 def db_is_empty():
     """True for a brand-new database (nothing to lose by restoring a backup over it)."""
     for table in ("wallets", "earn_log", "reacted", "rate_commands", "aliases", "marks",
-                  "announce", "guild_settings", "steal_cd"):
+                  "announce", "guild_settings", "steal_cd", "whitelist", "badwords"):
         if db.execute(f"SELECT 1 FROM {table} LIMIT 1").fetchone():
             return False
     if db.execute("SELECT 1 FROM currencies WHERE name != ? OR emoji IS NOT NULL LIMIT 1",
@@ -331,10 +375,56 @@ def get_steal_settings(gid):
     return lo, hi, cd, on
 
 
+def is_whitelisted(gid, uid, qname):
+    """True if the owner whitelisted this user for `qname` (a command, a whole group like 'sob', or '*')."""
+    for (entry,) in db.execute("SELECT command FROM whitelist WHERE guild_id=? AND user_id=?", (gid, uid)):
+        if entry == "*" or qname == entry or qname.startswith(entry + " "):
+            return True
+    return False
+
+
+FALLBACK_BAD = re.compile(
+    r"\b(fuck\w*|shit\w*|bitch\w*|asshole|bastard|dick\w*|cunt\w*|slut\w*|whore\w*|pussy|cock\w*|piss\w*)\b"
+)
+LEET = str.maketrans({"0": "o", "1": "i", "3": "e", "4": "a", "5": "s", "7": "t", "@": "a", "$": "s"})
+badword_cache = {}
+
+
+def get_badwords(gid):
+    if gid not in badword_cache:
+        badword_cache[gid] = [w for (w,) in db.execute("SELECT word FROM badwords WHERE guild_id=?", (gid,))]
+    return badword_cache[gid]
+
+
+def contains_bad_word(gid, text):
+    """Big word list (if installed) + a small built-in list + the owner's own words."""
+    if not text:
+        return False
+    low = text.lower()
+    lib = globals().get("_profanity")
+    if lib is not None:
+        try:
+            if lib.contains_profanity(low):
+                return True
+        except Exception:
+            pass
+    squashed = low.translate(LEET)
+    if FALLBACK_BAD.search(low) or FALLBACK_BAD.search(squashed):
+        return True
+    custom = get_badwords(gid)
+    if custom:
+        for word in custom:
+            pattern = rf"(?<!\w){re.escape(word)}(?!\w)"
+            if re.search(pattern, low) or re.search(pattern, squashed):
+                return True
+    return False
+
+
 # >>> LOGIC END
 
 
 def load_marks_cache():
+    badword_cache.clear()
     marks_cache.clear()
     for g, u, e in db.execute("SELECT guild_id, user_id, emoji FROM marks").fetchall():
         marks_cache[(g, u)] = e
@@ -388,34 +478,39 @@ async def find_backup_channel():
     return None
 
 
-async def latest_backup(channel):
-    async for msg in channel.history(limit=50):
+async def list_backups(channel, limit=100):
+    """[(message, attachment), ...] newest first."""
+    found = []
+    async for msg in channel.history(limit=limit):
         if msg.author.id == bot.user.id:
             for att in msg.attachments:
                 if att.filename == BACKUP_FILENAME:
-                    return att
-    return None
+                    found.append((msg, att))
+    return found
 
 
-async def restore_if_needed():
-    channel = await find_backup_channel()
-    if channel is None:
-        backup_state["note"] = f"no backup channel (create a private channel named #{BACKUP_CHANNEL_NAME})"
-        print(f"[backup] {backup_state['note']}")
-        return
-    backup_state["channel_id"] = channel.id
-    if not db_is_empty():
-        backup_state["note"] = "database already has data, nothing to restore"
-        return
-    att = await latest_backup(channel)
-    if att is None:
-        backup_state["note"] = "backup channel found, no backup in it yet"
-        return
-    data = await att.read()
+def backup_is_valid(path):
+    """A backup must open, pass sqlite's integrity check and contain the wallets table."""
+    try:
+        con = sqlite3.connect(path)
+        try:
+            ok = con.execute("PRAGMA integrity_check").fetchone()[0] == "ok"
+            tables = {r[0] for r in con.execute("SELECT name FROM sqlite_master WHERE type='table'")}
+        finally:
+            con.close()
+        return ok and "wallets" in tables
+    except sqlite3.Error:
+        return False
+
+
+def restore_from_bytes(data):
+    """Replace the live database with a backup. False (and nothing changed) if it's damaged."""
     with tempfile.TemporaryDirectory() as tmp:
         path = os.path.join(tmp, "restore.db")
         with open(path, "wb") as fh:
             fh.write(data)
+        if not backup_is_valid(path):
+            return False
         db.commit()
         db.execute("PRAGMA journal_mode=DELETE")   # restore into a plain journal, then switch back
         src = sqlite3.connect(path)
@@ -427,17 +522,47 @@ async def restore_if_needed():
     db.executescript(SCHEMA)
     db.commit()
     load_marks_cache()
-    backup_state["restored"] = True
-    backup_state["note"] = "restored from the latest backup"
-    print("[backup] restored the database from the latest backup")
+    return True
+
+
+async def restore_if_needed():
+    """On start: if the database is brand new, load the newest backup that is not damaged."""
+    channel = await find_backup_channel()
+    if channel is None:
+        backup_state["note"] = f"no backup channel (run ,backup setup or create a private #{BACKUP_CHANNEL_NAME})"
+        print(f"[backup] {backup_state['note']}")
+        return
+    backup_state["channel_id"] = channel.id
+    if not db_is_empty():
+        backup_state["note"] = "database already has data, nothing to restore"
+        return
+    backups = await list_backups(channel)
+    if not backups:
+        backup_state["note"] = "backup channel found, no backup in it yet"
+        return
+    for msg, att in backups:   # newest first, skip damaged ones
+        try:
+            data = await att.read()
+        except discord.HTTPException:
+            continue
+        if restore_from_bytes(data):
+            backup_state["restored"] = True
+            backup_state["note"] = f"restored from the backup made <t:{int(msg.created_at.timestamp())}:R>"
+            print("[backup] restored the database from the latest good backup")
+            return
+    backup_state["note"] = "found backups but none could be restored"
+    print(f"[backup] {backup_state['note']}")
 
 
 async def do_backup(force=False):
     """Upload a copy of the database to the backup channel (only if something changed)."""
     if not backup_state["channel_id"]:
         return False
-    if not force and db.total_changes == backup_state["last_changes"]:
-        return False
+    if not force:
+        if db.total_changes == backup_state["last_changes"]:
+            return False
+        if time.time() - backup_state["last_ts"] < MIN_BACKUP_GAP:
+            return False
     channel = bot.get_channel(backup_state["channel_id"]) or await bot.fetch_channel(backup_state["channel_id"])
     with tempfile.TemporaryDirectory() as tmp:
         path = os.path.join(tmp, BACKUP_FILENAME)
@@ -446,15 +571,18 @@ async def do_backup(force=False):
             db.backup(dest)
         finally:
             dest.close()
+        if not backup_is_valid(path):
+            print("[backup] the fresh backup failed its integrity check, not uploading it")
+            return False
+        size_kb = os.path.getsize(path) / 1024
         await channel.send(
-            embed=emb(f"Database backup · <t:{int(time.time())}:f>\nKeep this channel private.", title="💾 Backup"),
+            embed=emb(f"saved · <t:{int(time.time())}:f> · {size_kb:.1f} kb\nkeep this channel private.", title="🕯️ backup"),
             file=discord.File(path, BACKUP_FILENAME),
         )
     backup_state["last_changes"] = db.total_changes
     backup_state["last_ts"] = int(time.time())
 
-    # keep only the newest few backups
-    kept = 0
+    kept = 0   # keep only the newest few backups
     async for msg in channel.history(limit=100):
         if msg.author.id == bot.user.id and any(a.filename == BACKUP_FILENAME for a in msg.attachments):
             kept += 1
@@ -466,7 +594,7 @@ async def do_backup(force=False):
     return True
 
 
-@tasks.loop(minutes=1)
+@tasks.loop(seconds=15)
 async def backup_loop():
     try:
         await do_backup()
@@ -622,12 +750,12 @@ class StatsView(BaseView):
         total = get_user_total(gid, self.currency, self.member.id, self.period)
         label = self.currency.capitalize()
         icon = currency_icon(gid, self.currency)
-        embed = discord.Embed(title=f"{label} stats", color=STATS_COLOR)
+        embed = discord.Embed(title=f"🖤 {label.lower()} stats", color=STATS_COLOR)
         embed.add_field(name="User", value=self.member.mention, inline=False)
         embed.add_field(name=f"Total {label}s", value=f"`{total}` {icon}".strip(), inline=False)
         embed.set_thumbnail(url=self.member.display_avatar.url)
         embed.set_footer(
-            text=f"Requested by {self.ctx.author.name}", icon_url=self.ctx.author.display_avatar.url
+            text=f"requested by {self.ctx.author.name}", icon_url=self.ctx.author.display_avatar.url
         )
         return embed
 
@@ -656,7 +784,7 @@ class LeaderboardView(BaseView):
         self.page = min(self.page, pages - 1)
 
         icon = currency_icon(gid, cur)
-        embed = discord.Embed(title=f"{label}s Leaderboard {icon}".strip(), color=BOARD_COLOR)
+        embed = discord.Embed(title=f"🥀 {label.lower()}s leaderboard {icon}".strip(), color=BOARD_COLOR)
         guild_icon = self.ctx.guild.icon.url if self.ctx.guild.icon else None
         embed.set_author(name=f"Server Total {label}s: {total}", icon_url=guild_icon)
 
@@ -682,7 +810,7 @@ class LeaderboardView(BaseView):
                 ),
                 inline=False,
             )
-        embed.set_footer(text=f"Page {self.page + 1}/{pages}")
+        embed.set_footer(text=f"page {self.page + 1}/{pages}")
         return embed
 
 
@@ -698,14 +826,18 @@ async def send_leaderboard(ctx, currency):
     view.message = await ctx.send(embed=view.build_embed(), view=view)
 
 
-async def parse_member(ctx):
-    tokens = ctx.message.content.split()[1:]
+async def member_from(ctx, tokens):
+    """First token as a member if it is one, otherwise the person who ran the command."""
     if tokens:
         try:
             return await commands.MemberConverter().convert(ctx, tokens[0])
         except commands.BadArgument:
             pass
     return ctx.author
+
+
+async def parse_member(ctx):
+    return await member_from(ctx, ctx.message.content.split()[1:])
 
 
 # ====================== currency commands ======================
@@ -797,7 +929,7 @@ async def sob_debug(ctx):
     gid = ctx.guild.id
     perms = ctx.channel.permissions_for(ctx.guild.me)
     tick = lambda ok: "✅" if ok else "❌"
-    embed = discord.Embed(title=f"Sob debug — {BOT_VERSION}", color=STATS_COLOR)
+    embed = discord.Embed(title=f"🖤 sob debug — {BOT_VERSION}", color=STATS_COLOR)
     embed.add_field(name="Reaction that earns sob", value=get_currencies(gid)[DEFAULT_CURRENCY], inline=False)
     embed.add_field(
         name="Bot permissions in this channel",
@@ -978,20 +1110,20 @@ async def steal(ctx, member: discord.Member):
     gid = ctx.guild.id
     lo, hi, cooldown, enabled = get_steal_settings(gid)
     if not enabled:
-        return await say(ctx, "Stealing is turned off right now.", title="🥷 Steal")
+        return await say(ctx, "Stealing is turned off right now.", title="🕷️ steal")
     if member.bot or member.id == ctx.author.id:
-        return await say(ctx, "You can't steal from yourself or a bot.", title="🥷 Steal")
+        return await say(ctx, "You can't steal from yourself or a bot.", title="🕷️ steal")
 
     now = int(time.time())
     row = db.execute("SELECT ts FROM steal_cd WHERE guild_id=? AND user_id=?", (gid, ctx.author.id)).fetchone()
     if row and ctx.author.id != OWNER_ID:
         remaining = row[0] + cooldown - now
         if remaining > 0:
-            return await say(ctx, f"⏳ You can steal again in **{fmt_duration(remaining)}**.", title="🥷 Steal")
+            return await say(ctx, f"⏳ You can steal again in **{fmt_duration(remaining)}**.", title="🕷️ steal")
 
     available = get_balance(gid, DEFAULT_CURRENCY, member.id)
     if available <= 0:
-        return await say(ctx, f"{member.mention} has no {DEFAULT_CURRENCY} to steal.", title="🥷 Steal")
+        return await say(ctx, f"{member.mention} has no {DEFAULT_CURRENCY} to steal.", title="🕷️ steal")
 
     rolled = random.randint(lo, hi)
     amount = min(rolled, available)
@@ -1009,7 +1141,7 @@ async def steal(ctx, member: discord.Member):
         text = f"{ctx.author.mention} stole **{amount}** {DEFAULT_CURRENCY}{'s' if amount != 1 else ''} {icon} from {member.mention}!"
     else:
         text = f"{ctx.author.mention} tried to steal from {member.mention} but came back empty-handed."
-    embed = emb(text, title="🥷 Steal", color=GREY)
+    embed = emb(text, title="🕷️ steal", color=GREY)
     embed.set_thumbnail(url=member.display_avatar.url)
     embed.set_footer(text=f"Next steal in {fmt_duration(cooldown)}")
     await ctx.send(embed=embed)
@@ -1034,7 +1166,7 @@ async def setsteal(ctx, *args: str):
                 return await say(ctx, "I couldn't find that member.")
             with db:
                 db.execute("DELETE FROM steal_cd WHERE guild_id=? AND user_id=?", (gid, target.id))
-            return await say(ctx, f"Steal cooldown reset for {target.mention}.", title="🥷 Steal")
+            return await say(ctx, f"Steal cooldown reset for {target.mention}.", title="🕷️ steal")
         elif first.isdigit():
             lo, hi = (int(args[0]), int(args[1])) if len(args) > 1 and args[1].isdigit() else (0, int(args[0]))
             if not (0 <= lo <= hi <= 1_000_000):
@@ -1046,13 +1178,13 @@ async def setsteal(ctx, *args: str):
                 ctx,
                 "`,setsteal 0 5` — amount range\n`,setsteal cooldown 60` — minutes\n"
                 "`,setsteal on` / `off`\n`,setsteal reset @user` — clear someone's cooldown",
-                title="🥷 Steal settings",
+                title="🕷️ steal settings",
             )
     lo, hi, cd, on = get_steal_settings(gid)
     await say(
         ctx,
         f"Status: **{'on' if on else 'off'}**\nAmount: **{lo}–{hi}** {DEFAULT_CURRENCY}\nCooldown: **{fmt_duration(cd)}**",
-        title="🥷 Steal settings",
+        title="🕷️ steal settings",
         color=GREY,
     )
 
@@ -1122,7 +1254,7 @@ async def setgenderroles(ctx, *, args: str = ""):
 @commands.guild_only()
 async def genderroles(ctx):
     """,genderroles -> shows which roles are male / female"""
-    embed = discord.Embed(title="Gender roles", color=MATCH_COLOR)
+    embed = discord.Embed(title="🖤 gender roles", color=MATCH_COLOR)
     for gender in ("male", "female"):
         role_id = get_setting(ctx.guild.id, f"{gender}_role")
         role = ctx.guild.get_role(int(role_id)) if role_id else None
@@ -1174,27 +1306,33 @@ def choose_pair(guild, author):
     return pick_partner(guild.id, 0, pool_m), pick_partner(guild.id, 0, pool_f), None
 
 
-def make_match_embed(guild, a, b, requester):
+def make_match_embed(guild, a, b, requester, score=None, forced=False):
     gender_ids = {int(get_setting(guild.id, k) or 0) for k in ("male_role", "female_role")}
     skip = gender_ids | {guild.id}   # guild.id is the @everyone role
     shared = len((set(r.id for r in a.roles) & set(r.id for r in b.roles)) - skip)
 
     rng = random.Random(f"{min(a.id, b.id)}-{max(a.id, b.id)}")   # same pair = same base score
-    score = min(100, rng.randint(35, 80) + 5 * min(shared, 4))
+    base = min(100, rng.randint(35, 80) + 5 * min(shared, 4))
+    score = base if score is None else score
     tagline = rng.choice(TAGLINES)
 
-    for x, y in ((a, b), (b, a)):
-        history = recent_matches.setdefault((guild.id, x.id), [])
-        history.append(y.id)
-        del history[:-5]
+    if not forced:
+        for x, y in ((a, b), (b, a)):
+            history = recent_matches.setdefault((guild.id, x.id), [])
+            history.append(y.id)
+            del history[:-5]
 
-    embed = discord.Embed(title="💞 Match Found", description=f"**{a.display_name}** ❤ **{b.display_name}**", color=MATCH_COLOR)
+    embed = discord.Embed(
+        title="🖤 forced match" if forced else "🖤 match found",
+        description=goth(f"**{a.display_name}** ❤ **{b.display_name}**"),
+        color=MATCH_COLOR,
+    )
     embed.set_author(name=a.display_name, icon_url=a.display_avatar.url)
     embed.set_thumbnail(url=b.display_avatar.url)
-    embed.add_field(name="Compatibility", value=f"`{make_bar(score)}` **{score}%**", inline=False)
-    embed.add_field(name="Shared roles", value=str(shared))
-    embed.add_field(name="Vibe", value=f"*{tagline}*")
-    embed.set_footer(text=f"Requested by {requester.name}", icon_url=requester.display_avatar.url)
+    embed.add_field(name="compatibility", value=f"`{make_bar(score)}` **{score}%**", inline=False)
+    embed.add_field(name="shared roles", value=str(shared))
+    embed.add_field(name="vibe", value=f"*{tagline.lower()}*")
+    embed.set_footer(text=f"{'forced by' if forced else 'requested by'} {requester.name.lower()}", icon_url=requester.display_avatar.url)
     return embed
 
 
@@ -1256,17 +1394,39 @@ async def findmatch(ctx, mode: str = None):
 
 
 # ====================== custom meter commands (,command add randi) ======================
-async def run_rate(ctx, name):
-    member = await parse_member(ctx)
-    pct = random.randint(0, 100)
+async def run_rate(ctx, name, member=None, pct=None):
+    member = member or ctx.author
+    pct = random.randint(0, 100) if pct is None else pct
     msg = await ctx.send(embed=emb("🔍 scanning...", color=RATE_COLOR))
     await asyncio.sleep(1)
     embed = discord.Embed(
-        description=f"**{member.display_name}** is **{pct}%** {name}\n`{make_bar(pct)}` {pct}%",
+        description=goth(f"**{member.display_name}** is **{pct}%** {name}\n`{make_bar(pct)}` {pct}%"),
         color=RATE_COLOR,
     )
     embed.set_author(name=member.display_name, icon_url=member.display_avatar.url)
     await msg.edit(embed=embed)
+
+
+PP_MIN, PP_MAX = 1, 15
+
+
+async def send_pp(ctx, member, inches):
+    embed = discord.Embed(
+        title="🖤 pp size",
+        description=f"**{member.display_name.lower()}**\n`8{'=' * inches}D` — **{inches} inch{'es' if inches != 1 else ''}**",
+        color=GREY,
+    )
+    embed.set_thumbnail(url=member.display_avatar.url)
+    embed.set_footer(text=f"requested by {ctx.author.name.lower()}", icon_url=ctx.author.display_avatar.url)
+    await ctx.send(embed=embed)
+
+
+@bot.command(name="pp")
+@commands.guild_only()
+@commands.cooldown(1, 4, commands.BucketType.user)
+async def pp(ctx, member: discord.Member = None):
+    """,pp [@user] -> a random pp size (1-15 inches)"""
+    await send_pp(ctx, member or ctx.author, random.randint(PP_MIN, PP_MAX))
 
 
 @bot.group(name="command", invoke_without_command=True)
@@ -1406,6 +1566,171 @@ async def marks(ctx):
     await say(ctx, text[:4000], title="Marked users")
 
 
+# ====================== owner tools: force / whitelist / badwords ======================
+async def do_forcematch(ctx, tokens):
+    members, ping, pct = [], False, 100
+    for t in tokens:
+        low = t.lower()
+        if low in ("ping", "p"):
+            ping = True
+        elif low.isdigit():
+            pct = max(0, min(100, int(low)))
+        else:
+            try:
+                members.append(await commands.MemberConverter().convert(ctx, t))
+            except commands.BadArgument:
+                return await say(ctx, f"i couldn't find `{t}`.")
+    if not members or len(members) > 2:
+        return await say(ctx, "usage: `,forcematch @user` (you + them) or `,forcematch @user1 @user2`\n"
+                              "add a number for the percent (default 100) and `ping` to ping them.", title="🖤 forced match")
+    a, b = (ctx.author, members[0]) if len(members) == 1 else (members[0], members[1])
+    if a.id == b.id:
+        return await say(ctx, "you can't match someone with themselves.")
+    embed = make_match_embed(ctx.guild, a, b, ctx.author, score=pct, forced=True)
+    if ping:
+        await ctx.send(f"{a.mention} ❤️ {b.mention}", embed=embed)
+    else:
+        await ctx.send(embed=embed)
+
+
+@bot.command(name="forcematch")
+@is_bot_owner()
+@commands.guild_only()
+async def forcematch(ctx, *tokens: str):
+    """Owner only: ,forcematch @user [@user2] [percent] [ping] -> force a match (100% by default)"""
+    await do_forcematch(ctx, list(tokens))
+
+
+@bot.command(name="force")
+@is_bot_owner()
+@commands.guild_only()
+async def force(ctx, name: str, *, rest: str = ""):
+    """Owner only: ,force randi [@user] -> makes that command 100% (works on meters, pp and findmatch)"""
+    name = name.lower().lstrip(PREFIX)
+    tokens = rest.split()
+    if name in ("findmatch", "fm", "match"):
+        return await do_forcematch(ctx, tokens)
+    if name == "pp":
+        return await send_pp(ctx, await member_from(ctx, tokens), PP_MAX)
+    if db.execute("SELECT 1 FROM rate_commands WHERE guild_id=? AND name=?", (ctx.guild.id, name)).fetchone():
+        return await run_rate(ctx, name, await member_from(ctx, tokens), pct=100)
+    await say(ctx, f"there's no meter command called `{name}`. see `,command list`.")
+
+
+@bot.group(name="whitelist", invoke_without_command=True)
+@strict_owner()
+@commands.guild_only()
+async def whitelist(ctx, member: discord.Member, *, command: str):
+    """Owner only: ,whitelist @user sob give -> lets them use that owner command (or `all`)"""
+    name = " ".join(command.lower().lstrip(PREFIX).split())
+    if name in ("all", "*"):
+        entry = "*"
+    else:
+        cmd = bot.get_command(name)
+        if cmd is None:
+            return await say(ctx, f"there's no command called `{name}`.")
+        if cmd.qualified_name.split()[0] == "whitelist":
+            return await say(ctx, "only you can use `,whitelist`.")
+        entry = cmd.qualified_name
+    with db:
+        db.execute("INSERT OR IGNORE INTO whitelist VALUES (?, ?, ?)", (ctx.guild.id, member.id, entry))
+    shown = "every owner command" if entry == "*" else f"`,{entry}`"
+    await say(ctx, f"{member.mention} can now use {shown}.", title="🗝️ whitelist")
+
+
+@whitelist.command(name="remove")
+@strict_owner()
+@commands.guild_only()
+async def whitelist_remove(ctx, member: discord.Member, *, command: str):
+    """Owner only: ,whitelist remove @user sob give"""
+    name = " ".join(command.lower().lstrip(PREFIX).split())
+    entry = "*" if name in ("all", "*") else name
+    with db:
+        cur = db.execute("DELETE FROM whitelist WHERE guild_id=? AND user_id=? AND command=?",
+                         (ctx.guild.id, member.id, entry))
+    await say(ctx, f"removed `{name}` from {member.mention}." if cur.rowcount
+              else f"{member.mention} wasn't whitelisted for `{name}`.", title="🗝️ whitelist")
+
+
+@whitelist.command(name="list")
+@strict_owner()
+@commands.guild_only()
+async def whitelist_list(ctx, member: discord.Member = None):
+    """Owner only: ,whitelist list [@user]"""
+    if member:
+        rows = db.execute("SELECT user_id, command FROM whitelist WHERE guild_id=? AND user_id=? ORDER BY command",
+                          (ctx.guild.id, member.id)).fetchall()
+    else:
+        rows = db.execute("SELECT user_id, command FROM whitelist WHERE guild_id=? ORDER BY user_id, command",
+                          (ctx.guild.id,)).fetchall()
+    text = "\n".join(f"<@{u}> — `,{c}`" if c != "*" else f"<@{u}> — everything" for u, c in rows) or "nobody is whitelisted."
+    await say(ctx, text[:4000], title="🗝️ whitelist")
+
+
+@bot.group(name="badword", invoke_without_command=True)
+@is_bot_owner()
+@commands.guild_only()
+async def badword_group(ctx):
+    """Owner only: ,badword on|off|add|remove|list -> the bot reacts ⁉️ to bad words"""
+    state = get_setting(ctx.guild.id, "badwords_on", "on")
+    await say(ctx, f"status: **{state}**\n`,badword on` · `,badword off`\n"
+                   "`,badword add <word>` · `,badword remove <word>` · `,badword list`", title="⁉️ badwords")
+
+
+@badword_group.command(name="on")
+@is_bot_owner()
+@commands.guild_only()
+async def badword_on(ctx):
+    """Owner only: turn the ⁉️ reactions on"""
+    set_setting(ctx.guild.id, "badwords_on", "on")
+    await say(ctx, "i'll react ⁉️ to bad words and slurs.", title="⁉️ badwords")
+
+
+@badword_group.command(name="off")
+@is_bot_owner()
+@commands.guild_only()
+async def badword_off(ctx):
+    """Owner only: turn the ⁉️ reactions off"""
+    set_setting(ctx.guild.id, "badwords_on", "off")
+    await say(ctx, "badword reactions are off.", title="⁉️ badwords")
+
+
+@badword_group.command(name="add")
+@is_bot_owner()
+@commands.guild_only()
+async def badword_add(ctx, *, word: str):
+    """Owner only: ,badword add <word> -> also react to this word"""
+    word = " ".join(word.lower().split())
+    if not word or len(word) > 40:
+        return await say(ctx, "give me a word (up to 40 characters).")
+    with db:
+        db.execute("INSERT OR IGNORE INTO badwords VALUES (?, ?)", (ctx.guild.id, word))
+    badword_cache.pop(ctx.guild.id, None)
+    await say(ctx, "added.", title="⁉️ badwords")
+
+
+@badword_group.command(name="remove")
+@is_bot_owner()
+@commands.guild_only()
+async def badword_remove(ctx, *, word: str):
+    """Owner only: ,badword remove <word>"""
+    word = " ".join(word.lower().split())
+    with db:
+        cur = db.execute("DELETE FROM badwords WHERE guild_id=? AND word=?", (ctx.guild.id, word))
+    badword_cache.pop(ctx.guild.id, None)
+    await say(ctx, "removed." if cur.rowcount else "that word wasn't in your list.", title="⁉️ badwords")
+
+
+@badword_group.command(name="list")
+@is_bot_owner()
+@commands.guild_only()
+async def badword_list(ctx):
+    """Owner only: your own extra words (the built-in list is always on)"""
+    words = get_badwords(ctx.guild.id)
+    text = ", ".join(f"||{w}||" for w in words) or "none yet. the built-in list is always on."
+    await say(ctx, text[:4000], title="⁉️ badwords")
+
+
 # ====================== ping / announcements / backup ======================
 def fmt_uptime(seconds):
     seconds = int(seconds)
@@ -1418,17 +1743,18 @@ def fmt_uptime(seconds):
 @bot.command(name="ping")
 async def ping(ctx):
     """,ping -> shows the bot is active"""
-    embed = discord.Embed(title="🏓 Pong!", color=GREY)
-    embed.add_field(name="Latency", value=f"`{round(bot.latency * 1000)} ms`")
-    embed.add_field(name="Uptime", value=f"`{fmt_uptime(time.time() - START_TIME)}`")
-    embed.set_footer(text=f"Version {BOT_VERSION}")
+    embed = discord.Embed(title="🦇 pong", color=GREY)
+    embed.add_field(name="latency", value=f"`{round(bot.latency * 1000)} ms`")
+    embed.add_field(name="uptime", value=f"`{fmt_uptime(time.time() - START_TIME)}`")
+    embed.set_footer(text=f"version {BOT_VERSION}")
     await ctx.send(embed=embed)
 
 
 @bot.group(name="announce", invoke_without_command=True)
+@is_bot_owner()
 @commands.guild_only()
 async def announce_group(ctx):
-    """,announce -> online announcements (set / off)"""
+    """Owner only: ,announce set|off -> online announcements"""
     await say(ctx, "`,announce set [#channel]`\n`,announce off`", title="Announcements")
 
 
@@ -1460,24 +1786,54 @@ async def announce_off(ctx):
 @is_bot_owner()
 @commands.guild_only()
 async def backup_group(ctx):
-    """Owner only: ,backup now | ,backup status -> the automatic database backup"""
-    await say(ctx, "`,backup now` — save a backup right now\n`,backup status` — is it working?", title="Backup")
+    """Owner only: ,backup setup|now|status|list|restore -> the automatic database backup"""
+    await say(ctx, "`,backup setup` — make the private backup channel\n`,backup now` — save right now\n"
+                   "`,backup status` — is it working?\n`,backup list` — recent backups\n"
+                   "`,backup restore confirm` — load the newest backup", title="🕯️ backup")
+
+
+@backup_group.command(name="setup")
+@is_bot_owner()
+@commands.guild_only()
+async def backup_setup(ctx):
+    """Owner only: creates the private #bot-backup channel and saves the first backup"""
+    guild = ctx.guild
+    channel = discord.utils.get(guild.text_channels, name=BACKUP_CHANNEL_NAME)
+    if channel is None:
+        overwrites = {
+            guild.default_role: discord.PermissionOverwrite(view_channel=False),
+            guild.me: discord.PermissionOverwrite(view_channel=True, send_messages=True, attach_files=True,
+                                                  read_message_history=True, embed_links=True),
+            ctx.author: discord.PermissionOverwrite(view_channel=True, read_message_history=True),
+        }
+        try:
+            channel = await guild.create_text_channel(BACKUP_CHANNEL_NAME, overwrites=overwrites, reason="bot database backups")
+        except discord.HTTPException as exc:
+            return await say(ctx, f"i couldn't create the channel: {exc}\ngive me **manage channels**, or make a private "
+                                  f"channel called **#{BACKUP_CHANNEL_NAME}** yourself and run this again.", title="🕯️ backup")
+    backup_state["channel_id"] = channel.id
+    try:
+        await do_backup(force=True)
+    except discord.HTTPException as exc:
+        return await say(ctx, f"the channel is {channel.mention} but i can't post there: {exc}\n"
+                              "i need view channel, send messages, attach files and read message history.", title="🕯️ backup")
+    await say(ctx, f"backups go to {channel.mention} (private). the first one is saved. "
+                   "from now on everything is saved automatically.", title="🕯️ backup")
 
 
 @backup_group.command(name="now")
 @is_bot_owner()
 @commands.guild_only()
 async def backup_now(ctx):
-    """Owner only: save a backup right now (do this before updating the bot)"""
+    """Owner only: save a backup right now"""
     if not backup_state["channel_id"]:
-        return await say(ctx, f"No backup channel yet. Create a private text channel named **#{BACKUP_CHANNEL_NAME}** "
-                              "(only you and the bot can see it) and restart the bot.", title="Backup")
+        return await say(ctx, "no backup channel yet. run `,backup setup`.", title="🕯️ backup")
     try:
         await do_backup(force=True)
     except discord.HTTPException as exc:
-        return await say(ctx, f"Backup failed: {exc}\nThe bot needs View Channel, Send Messages, Attach Files "
-                              "and Read Message History in the backup channel.", title="Backup")
-    await say(ctx, "Backup saved.", title="💾 Backup")
+        return await say(ctx, f"backup failed: {exc}\nthe bot needs view channel, send messages, attach files "
+                              "and read message history in the backup channel.", title="🕯️ backup")
+    await say(ctx, "backup saved.", title="🕯️ backup")
 
 
 @backup_group.command(name="status")
@@ -1485,125 +1841,205 @@ async def backup_now(ctx):
 @commands.guild_only()
 async def backup_status(ctx):
     """Owner only: shows the backup channel and the last backup time"""
-    channel = f"<#{backup_state['channel_id']}>" if backup_state["channel_id"] else "not found"
+    channel = f"<#{backup_state['channel_id']}>" if backup_state["channel_id"] else "not set up"
     last = f"<t:{backup_state['last_ts']}:R>" if backup_state["last_ts"] else "none this session"
-    embed = discord.Embed(title="💾 Backup status", color=GREY)
-    embed.add_field(name="Channel", value=channel)
-    embed.add_field(name="Last backup", value=last)
-    embed.add_field(name="At startup", value=backup_state["note"], inline=False)
-    embed.add_field(name="Needs", value=f"A private channel named **#{BACKUP_CHANNEL_NAME}** — or set the "
-                                        "`BACKUP_CHANNEL_ID` variable. Bot permissions: View Channel, Send Messages, "
-                                        "Attach Files, Read Message History.", inline=False)
+    embed = discord.Embed(title="🕯️ backup status", color=GREY)
+    embed.add_field(name="channel", value=channel)
+    embed.add_field(name="last backup", value=last)
+    embed.add_field(name="at startup", value=backup_state["note"], inline=False)
+    embed.add_field(name="how it works", value="every change is saved within ~30 seconds, and once more when the bot "
+                                               "shuts down. run `,backup setup` if the channel is missing.", inline=False)
     await ctx.send(embed=embed)
 
 
-# ====================== help panel ======================
-def help_categories(gid):
-    """{category: (emoji, [(usage, description), ...])}"""
+@backup_group.command(name="list")
+@is_bot_owner()
+@commands.guild_only()
+async def backup_list(ctx):
+    """Owner only: the most recent backups"""
+    if not backup_state["channel_id"]:
+        return await say(ctx, "no backup channel yet. run `,backup setup`.", title="🕯️ backup")
+    channel = bot.get_channel(backup_state["channel_id"]) or await bot.fetch_channel(backup_state["channel_id"])
+    backups = await list_backups(channel)
+    lines = [f"`{i}.` <t:{int(m.created_at.timestamp())}:f> · {a.size / 1024:.1f} kb" for i, (m, a) in enumerate(backups[:10], 1)]
+    await say(ctx, "\n".join(lines) or "no backups yet.", title="🕯️ backups")
+
+
+@backup_group.command(name="restore")
+@is_bot_owner()
+@commands.guild_only()
+async def backup_restore(ctx, confirm: str = None):
+    """Owner only: ,backup restore confirm -> replace everything with the newest good backup"""
+    if (confirm or "").lower() != "confirm":
+        return await say(ctx, "this replaces everything the bot knows right now with the newest backup.\n"
+                              "run `,backup restore confirm` if you're sure.", title="🕯️ backup")
+    if not backup_state["channel_id"]:
+        return await say(ctx, "no backup channel yet. run `,backup setup`.", title="🕯️ backup")
+    channel = bot.get_channel(backup_state["channel_id"]) or await bot.fetch_channel(backup_state["channel_id"])
+    for msg, att in await list_backups(channel):
+        data = await att.read()
+        if restore_from_bytes(data):
+            backup_state["last_changes"] = db.total_changes
+            return await say(ctx, f"restored the backup from <t:{int(msg.created_at.timestamp())}:f>.", title="🕯️ backup")
+    await say(ctx, "i couldn't find a backup that isn't damaged.", title="🕯️ backup")
+
+
+# ====================== help panels ======================
+def public_help(gid):
+    """{category: (emoji, [(covers, usage, description), ...])} — what everyone can see."""
     cats = {}
     money = [
-        ("`,sobs [@user]`", "stats card with All / 1d / 7d buttons (`,sob`, `,bal`)"),
-        ("`,leaderboard [currency]`", "paged leaderboard (`,lb`, `,top`)"),
-        ("`,give @user amount [currency]`", "send currency to someone"),
-        ("`,steal @user`", "steal 0–5 sobs (1 hour cooldown)"),
+        (("sobs", "sob"), "`,sobs [@user]`", "stats card with all / 1d / 7d buttons (`,sob`, `,bal`)"),
+        (("leaderboard",), "`,leaderboard [currency]`", "paged leaderboard (`,lb`, `,top`)"),
+        (("give",), "`,give @user amount [currency]`", "send currency to someone"),
+        (("steal",), "`,steal @user`", "steal 0–5 sobs (1 hour cooldown)"),
+        (("currency", "currency list"), "`,currency list`", "all currencies"),
     ]
     for name in get_currencies(gid):
         if name != DEFAULT_CURRENCY:
-            money.append((f"`,{name}s [@user]` · `,{name}lb`", f"{name} stats and leaderboard"))
-    cats["Currency"] = ("💰", money)
+            money.append(((), f"`,{name}s [@user]` · `,{name}lb`", f"{name} stats and leaderboard"))
+    cats["currency"] = ("🥀", money)
 
-    cats["Match"] = ("💞", [
-        ("`,findmatch`", "males match with females, females with males (`,fm`)"),
-        ("`,findmatch ping`", "same, and pings you both (`,fm p`)"),
-        ("`,genderroles`", "shows the male / female roles"),
+    cats["match"] = ("🖤", [
+        (("findmatch",), "`,findmatch`", "males match with females, females with males (`,fm`)"),
+        ((), "`,findmatch ping`", "same, and pings you both (`,fm p`)"),
+        (("genderroles",), "`,genderroles`", "shows the male / female roles"),
     ])
 
-    fun = [(f"`,{n} [@user]`", f"how {n} you are")
-           for (n,) in db.execute("SELECT name FROM rate_commands WHERE guild_id=?", (gid,)).fetchall()]
-    if fun:
-        cats["Meters"] = ("📊", fun)
+    fun = [(("pp",), "`,pp [@user]`", "random pp size, 1 to 15 inches")]
+    for (n,) in db.execute("SELECT name FROM rate_commands WHERE guild_id=?", (gid,)).fetchall():
+        fun.append(((), f"`,{n} [@user]`", f"how {n} you are"))
+    cats["fun"] = ("🕷️", fun)
 
-    cats["Marking"] = ("📌", [
-        ("`,mark @user <emoji>`", "the bot reacts to their messages (needs Manage Roles)"),
-        ("`,unmark @user`", "stop marking someone"),
-        ("`,marks`", "who is marked"),
+    cats["marking"] = ("📌", [
+        (("mark",), "`,mark @user <emoji>`", "the bot reacts to their messages (needs manage roles)"),
+        (("unmark",), "`,unmark @user`", "stop marking someone"),
+        (("marks",), "`,marks`", "who is marked"),
     ])
 
-    cats["Info"] = ("ℹ️", [
-        ("`,help [command]`", "this panel, or details for one command"),
-        ("`,ping`", "is the bot active?"),
-        ("`,currency list`", "all currencies"),
-        ("`,command list`", "custom meter commands"),
-        ("`,alias list`", "short forms"),
+    cats["info"] = ("🦇", [
+        (("help",), "`,help [command]`", "this panel, or details for one command"),
+        (("ping",), "`,ping`", "is the bot active?"),
+        (("ownerhelp",), "`,ownerhelp`", "owner-only commands (owner + whitelisted people)"),
+        (("command", "command list"), "`,command list`", "custom meter commands"),
+        (("alias", "alias list"), "`,alias list`", "short forms"),
     ])
 
     aliases = db.execute("SELECT short, full FROM aliases WHERE guild_id=? ORDER BY short", (gid,)).fetchall()
     if aliases:
-        cats["Short forms"] = ("🔗", [(f"`,{s}`", f"runs `,{f}`") for s, f in aliases])
+        cats["short forms"] = ("🔗", [((), f"`,{s}`", f"runs `,{f}`") for s, f in aliases])
 
-    cats["Owner"] = ("👑", [
-        ("`,sob set <emoji>`", "reaction that earns sob"),
-        ("`,sob give @user n` · `,sob remove @user [n]`", "add / remove sobs"),
-        ("`,sob self on|off` · `,sob bots on|off`", "own / bot reactions count"),
-        ("`,sob debug`", "why aren't sobs counting?"),
-        ("`,currency add|remove|set|give|take`", "manage extra currencies"),
-        ("`,command add|remove <name>`", "custom meter commands"),
-        ("`,alias add|remove`", "short forms like `fm p = findmatch ping`"),
-        ("`,setsteal`", "steal range, cooldown, on/off, reset"),
-        ("`,setgenderroles male|female @Role`", "gender roles for matching"),
-        ("`,announce set|off`", "online announcement"),
-        ("`,backup now|status`", "database backup"),
-    ])
+    # safety net: any public command missing from the lists above still shows up
+    covered = {q for _, entries in cats.values() for covers, _, _ in entries for q in covers}
+    extra = [c for c in bot.walk_commands() if not is_owner_cmd(c) and c.qualified_name not in covered]
+    if extra:
+        cats["other"] = ("✨", [((), f"`,{c.qualified_name}`", (c.help or "").split("->")[-1].strip()) for c in extra])
     return cats
 
 
-def command_count():
-    return len(set(bot.walk_commands()))
+OWNER_HELP = {
+    "money": ("🥀", [
+        ("sob set", "`,sob set <emoji>`", "the reaction that earns sob"),
+        ("sob give", "`,sob give @user n`", "give sobs"),
+        ("sob remove", "`,sob remove @user [n]`", "remove sobs (all if no number)"),
+        ("sob self", "`,sob self on|off`", "do reactions on your own messages count?"),
+        ("sob bots", "`,sob bots on|off`", "do reactions from bots count?"),
+        ("sob debug", "`,sob debug`", "why aren't sobs counting?"),
+        ("currency add", "`,currency add <name> <emoji>`", "new currency + leaderboard"),
+        ("currency remove", "`,currency remove <name>`", "delete a currency"),
+        ("currency set", "`,currency set <name> <emoji>`", "change its reaction"),
+        ("currency give", "`,currency give <name> @user n`", "give a currency"),
+        ("currency take", "`,currency take <name> @user [n]`", "take a currency"),
+        ("setsteal", "`,setsteal`", "steal range, cooldown, on/off, reset @user (`,set steal`)"),
+    ]),
+    "match & fun": ("🖤", [
+        ("setgenderroles", "`,setgenderroles male|female @Role`", "gender roles for matching"),
+        ("forcematch", "`,forcematch @user [@user2] [%] [ping]`", "force a match (100% default)"),
+        ("force", "`,force randi [@user]`", "force a command to 100% (meters, pp, findmatch)"),
+        ("command add", "`,command add <name>`", "new meter command like `,randi`"),
+        ("command remove", "`,command remove <name>`", "delete a meter command"),
+        ("alias add", "`,alias add fm p = findmatch ping`", "make a short form"),
+        ("alias remove", "`,alias remove fm p`", "delete a short form"),
+    ]),
+    "moderation": ("⁉️", [
+        ("badword on", "`,badword on`", "react ⁉️ to bad words and slurs"),
+        ("badword off", "`,badword off`", "stop reacting"),
+        ("badword add", "`,badword add <word>`", "also react to this word"),
+        ("badword remove", "`,badword remove <word>`", "stop reacting to it"),
+        ("badword list", "`,badword list`", "your extra words"),
+    ]),
+    "system": ("🕯️", [
+        ("announce set", "`,announce set [#channel]`", "post when the bot comes online"),
+        ("announce off", "`,announce off`", "stop that"),
+        ("backup setup", "`,backup setup`", "make the private backup channel"),
+        ("backup now", "`,backup now`", "save a backup right now"),
+        ("backup status", "`,backup status`", "is it working?"),
+        ("backup list", "`,backup list`", "recent backups"),
+        ("backup restore", "`,backup restore confirm`", "load the newest good backup"),
+        ("whitelist", "`,whitelist @user sob give`", "let someone use one owner command (or `all`)"),
+        ("whitelist remove", "`,whitelist remove @user sob give`", "take it away"),
+        ("whitelist list", "`,whitelist list [@user]`", "who can use what"),
+    ]),
+}
 
 
-def help_home_embed():
+def owner_help_for(gid, uid):
+    """Owner sees everything; a whitelisted person only sees what they were allowed."""
+    is_owner = uid == OWNER_ID
+    cats = {}
+    for name, (emoji, entries) in OWNER_HELP.items():
+        shown = [(u, d) for q, u, d in entries
+                 if is_owner or (not q.startswith("whitelist") and is_whitelisted(gid, uid, q))]
+        if shown:
+            cats[name] = (emoji, shown)
+    return cats
+
+
+def home_embed(count, owner=False):
     embed = discord.Embed(
-        title=f"{bot.user.name} • Help",
-        description="Choose a category below.\nUse `,help <command>` for details.\n\n"
-                    f"**{command_count()} commands**",
+        title=f"{bot.user.name.lower()} • {'owner ' if owner else ''}help",
+        description="choose a category below.\nuse `,help <command>` for details.\n\n"
+                    f"**{count} command{'s' if count != 1 else ''}**",
         color=BLACK,
     )
     if bot.user.display_avatar:
         embed.set_thumbnail(url=bot.user.display_avatar.url)
-    embed.set_footer(text=f"Version {BOT_VERSION}")
+    embed.set_footer(text=f"version {BOT_VERSION}")
     return embed
 
 
-def help_category_embed(gid, name):
-    emoji, entries = help_categories(gid)[name]
+def category_embed(name, emoji, entries):
     lines = [f"{usage} — {desc}" for usage, desc in entries]
-    embed = discord.Embed(title=f"{emoji} {name}", description="\n".join(lines)[:4000], color=GREY)
-    embed.set_footer(text="Use ,help <command> for details")
+    embed = discord.Embed(title=f"{emoji} {name}", description=goth("\n".join(lines))[:4000], color=GREY)
+    embed.set_footer(text="use ,help <command> for details")
     return embed
 
 
 class HelpSelect(discord.ui.Select):
-    def __init__(self, gid):
-        options = [discord.SelectOption(label="Home", emoji="🏠", value="__home__")]
-        for name, (emoji, entries) in help_categories(gid).items():
-            options.append(discord.SelectOption(label=name, emoji=emoji, description=f"{len(entries)} commands", value=name))
-        super().__init__(placeholder="Select a category", options=options, min_values=1, max_values=1)
-        self.gid = gid
+    def __init__(self, cats):
+        options = [discord.SelectOption(label="home", emoji="🏠", value="__home__")]
+        for name, (emoji, entries) in cats.items():
+            options.append(discord.SelectOption(label=name, emoji=emoji, description=f"{len(entries)} command{'s' if len(entries) != 1 else ''}", value=name))
+        super().__init__(placeholder="select a category", options=options[:25], min_values=1, max_values=1)
 
     async def callback(self, interaction: discord.Interaction):
-        if interaction.user.id != self.view.author_id:
+        view = self.view
+        if interaction.user.id != view.author_id:
             return await interaction.response.send_message(embed=not_yours(), ephemeral=True)
         choice = self.values[0]
-        embed = help_home_embed() if choice == "__home__" else help_category_embed(self.gid, choice)
-        await interaction.response.edit_message(embed=embed, view=self.view)
+        if choice == "__home__":
+            embed = view.home
+        else:
+            emoji, entries = view.cats[choice]
+            embed = category_embed(choice, emoji, entries)
+        await interaction.response.edit_message(embed=embed, view=view)
 
 
 class HelpView(discord.ui.View):
-    def __init__(self, author_id, gid):
+    def __init__(self, author_id, cats, home):
         super().__init__(timeout=VIEW_TIMEOUT)
-        self.author_id = author_id
-        self.message = None
-        self.add_item(HelpSelect(gid))
+        self.author_id, self.cats, self.home, self.message = author_id, cats, home, None
+        self.add_item(HelpSelect(cats))
 
     async def on_timeout(self):
         for item in self.children:
@@ -1618,22 +2054,36 @@ class HelpView(discord.ui.View):
 @bot.command(name="help", aliases=["commands", "cmds"])
 @commands.guild_only()
 async def help_command(ctx, *, name: str = None):
-    """,help [command] -> the command panel, or details for one command"""
+    """,help [command] -> every command everyone can use, or details for one command"""
     if name:
         cmd = bot.get_command(name.lower().lstrip(PREFIX).strip())
         if cmd is None:
-            return await say(ctx, f"There's no command called `{name}`. Try `,help`.")
-        text = (cmd.help or "No description.").strip()
+            return await say(ctx, f"there's no command called `{name}`. try `,help`.")
+        text = (cmd.help or "no description.").strip()
         embed = discord.Embed(title=f",{cmd.qualified_name}", description=text, color=GREY)
-        embed.add_field(name="Usage", value=f"`,{cmd.qualified_name} {cmd.signature}`".replace(" `", "`"), inline=False)
+        embed.add_field(name="usage", value=f"`,{cmd.qualified_name} {cmd.signature}`".replace(" `", "`"), inline=False)
         if cmd.aliases:
-            embed.add_field(name="Short names", value=" ".join(f"`,{a}`" for a in cmd.aliases))
+            embed.add_field(name="short names", value=" ".join(f"`,{a}`" for a in cmd.aliases))
         if isinstance(cmd, commands.Group) and cmd.commands:
-            embed.add_field(name="Subcommands", value=" ".join(f"`{c.name}`" for c in cmd.commands), inline=False)
+            embed.add_field(name="subcommands", value=" ".join(f"`{c.name}`" for c in cmd.commands), inline=False)
         return await ctx.send(embed=embed)
 
-    view = HelpView(ctx.author.id, ctx.guild.id)
-    view.message = await ctx.send(embed=help_home_embed(), view=view)
+    cats = {n: (e, [(u, d) for _, u, d in entries]) for n, (e, entries) in public_help(ctx.guild.id).items()}
+    count = len([c for c in bot.walk_commands() if not is_owner_cmd(c)])
+    view = HelpView(ctx.author.id, cats, home_embed(count))
+    view.message = await ctx.send(embed=view.home, view=view)
+
+
+@bot.command(name="ownerhelp", aliases=["ohelp"])
+@commands.guild_only()
+async def ownerhelp(ctx):
+    """,ownerhelp -> the owner-only commands (the owner, and whitelisted people see what they can use)"""
+    cats = owner_help_for(ctx.guild.id, ctx.author.id)
+    if not cats:
+        return await say(ctx, "only the owner and whitelisted people can use this.")
+    count = sum(len(entries) for _, entries in cats.values())
+    view = HelpView(ctx.author.id, cats, home_embed(count, owner=True))
+    view.message = await ctx.send(embed=view.home, view=view)
 
 
 # ====================== message routing ======================
@@ -1664,7 +2114,7 @@ async def run_dynamic(ctx):
         return await say(ctx, f"⏳ Wait **{math.ceil(wait)}s** before using this again.")
 
     if is_rate:
-        await run_rate(ctx, name)
+        await run_rate(ctx, name, await parse_member(ctx))
     elif want_board:
         await send_leaderboard(ctx, currency)
     else:
@@ -1686,6 +2136,10 @@ async def on_message(message: discord.Message):
             return
 
         last_active[(message.guild.id, message.author.id)] = time.time()
+
+        if (message.content and get_setting(message.guild.id, "badwords_on", "on") == "on"
+                and contains_bad_word(message.guild.id, message.content)):
+            spawn(mark_message(message, BAD_REACTION))
 
         emoji = marks_cache.get((message.guild.id, message.author.id))
         if emoji:
@@ -1769,7 +2223,7 @@ async def on_ready():
     if ANNOUNCE_CHANNEL_ID:
         channel_ids.add(ANNOUNCE_CHANNEL_ID)
     embed = discord.Embed(
-        title="🟢 Bot is online",
+        title="🌑 bot is online",
         description=f"**{bot.user.name}** is active ({BOT_VERSION}).\nLatency: `{round(bot.latency * 1000)} ms`\n"
                     f"Backup: {backup_state['note']}",
         color=BLACK,
@@ -1785,7 +2239,33 @@ async def on_ready():
             print(f"[announce] can't post in {channel_id}: {exc}")
 
 
-token = os.getenv("DISCORD_TOKEN")
-if not token:
-    raise RuntimeError("DISCORD_TOKEN is not set")
-bot.run(token.strip())
+async def _run(token):
+    """Runs the bot; on a redeploy (SIGTERM) it saves one last backup before closing."""
+    async with bot:
+        stop = asyncio.Event()
+        loop = asyncio.get_running_loop()
+        for sig in (signal.SIGTERM, signal.SIGINT):
+            try:
+                loop.add_signal_handler(sig, stop.set)
+            except (NotImplementedError, RuntimeError):
+                pass
+        runner = asyncio.create_task(bot.start(token))
+        waiter = asyncio.create_task(stop.wait())
+        done, _ = await asyncio.wait({runner, waiter}, return_when=asyncio.FIRST_COMPLETED)
+        if waiter in done:
+            print("[shutdown] saving a final backup...")
+            try:
+                await asyncio.wait_for(do_backup(force=True), timeout=8)
+            except Exception:
+                traceback.print_exc()
+        else:
+            waiter.cancel()
+            runner.result()   # shows login problems in the logs
+
+
+if __name__ == "__main__":
+    token = os.getenv("DISCORD_TOKEN")
+    if not token:
+        raise RuntimeError("DISCORD_TOKEN is not set")
+    discord.utils.setup_logging()
+    asyncio.run(_run(token.strip()))
