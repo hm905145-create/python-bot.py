@@ -36,7 +36,7 @@ DEFAULT_CURRENCY = "sob"
 PER_PAGE = 10
 VIEW_TIMEOUT = 120
 START_TIME = time.time()
-BOT_VERSION = "v13"                               # shown in ,ping / ,help / startup log
+BOT_VERSION = "v14"                               # shown in ,ping / ,help / startup log
 DEFAULT_SOB_EMOJI = os.getenv("SOB_EMOJI", "😭")  # earns sob even before ,sob set
 
 # automatic backups: the bot stores its database in a private Discord channel and
@@ -1492,30 +1492,20 @@ def render_match_card(name_a, name_b, avatar_a, avatar_b, score, tagline):
     return out.getvalue()
 
 
-# ---- the dark / goth card: a simple wedding-invitation layout. The background is drawn once and reused.
-CARD_DIR = os.path.dirname(os.path.abspath(__file__))   # optional fonts card-italic.ttf / card-regular.ttf live here
-G_SIZE, G_SS = 900, 2
-G_EDGE, G_CENTER = (5, 4, 7), (26, 20, 28)
-G_SILVER, G_SILVER_DIM = (128, 118, 128), (66, 52, 60)
-G_BONE, G_ASH = (232, 224, 226), (150, 140, 148)
-G_CRIMSON, G_CRIMSON_DARK = (170, 28, 52), (38, 5, 12)
-G_LEAF, G_LEAF_EDGE = (30, 42, 34), (12, 18, 14)
-_G_BASE = None
+# ---- the findmatch card: a foggy forest photo with the match drawn on top (card-forest.jpg next to main.py)
+CARD_DIR = os.path.dirname(os.path.abspath(__file__))   # card-forest.jpg and the optional card-*.ttf fonts live here
+CARD_BG = os.path.join(CARD_DIR, "card-forest.jpg")
+_BG = {}
+F_RED, F_TEXT, F_TITLE, F_GREY = (150, 26, 34), (205, 205, 205), (216, 216, 216), (176, 176, 176)
 
 
-def g_font(kind, size, weight=None):
+def card_font(kind, size):
     names = {"italic": ("card-italic.ttf", "DejaVuSerif-Italic.ttf"),
              "regular": ("card-regular.ttf", "DejaVuSerif.ttf")}[kind]
     for name in names:
         for folder in (CARD_DIR, "/usr/share/fonts/truetype/dejavu/", "/usr/share/fonts/dejavu/"):
             try:
-                font = ImageFont.truetype(os.path.join(folder, name), size)
-                if weight:
-                    try:
-                        font.set_variation_by_axes([weight])
-                    except Exception:
-                        pass
-                return font
+                return ImageFont.truetype(os.path.join(folder, name), size)
             except OSError:
                 continue
     try:
@@ -1524,155 +1514,131 @@ def g_font(kind, size, weight=None):
         return ImageFont.load_default()
 
 
-def g_heart_img(size, color):
-    big = Image.new("RGBA", (size * 4, size * 4), (0, 0, 0, 0))
+def forest_bg():
+    if "bg" not in _BG:
+        _BG["bg"] = Image.open(CARD_BG).convert("RGB")
+    return _BG["bg"]
+
+
+def f_text(d, x, y, text, font, fill):
+    """Centered on x, baseline at y."""
+    try:
+        d.text((x, y), text, font=font, fill=fill, anchor="ms")
+    except Exception:   # bitmap fallback font has no anchors
+        d.text((x - d.textlength(text, font=font) / 2, y - font.size if hasattr(font, "size") else y - 20), text, font=font, fill=fill)
+
+
+def f_line(img, y, x1, x2):
+    """Thin light line that fades out at both ends."""
+    w = x2 - x1
+    strip = Image.new("RGBA", (w, 3), (0, 0, 0, 0))
+    px_ = strip.load()
+    for x in range(w):
+        t = x / (w - 1)
+        a = int(210 * min(1.0, min(t, 1 - t) * 6))
+        for yy in (0, 1):
+            px_[x, yy] = (205, 205, 205, a if yy == 0 else a // 2)
+    img.paste(strip, (x1, y), strip)
+
+
+def f_heart(img, cx, cy, width, color):
+    """Outline heart (drawn 4x for smooth edges)."""
+    k = 4
+    size = int(width * 1.5)
+    big = Image.new("RGBA", (size * k, size * k), (0, 0, 0, 0))
+    d = ImageDraw.Draw(big)
     pts = []
-    for i in range(80):
-        t = 2 * math.pi * i / 80
-        pts.append((size * 2 + 16 * math.sin(t) ** 3 * size * 3.1 / 34,
-                    size * 2.1 - (13 * math.cos(t) - 5 * math.cos(2 * t) - 2 * math.cos(3 * t) - math.cos(4 * t)) * size * 3.1 / 34))
-    ImageDraw.Draw(big).polygon(pts, fill=color)
-    return big.resize((size, size), Image.LANCZOS)
+    for i in range(160):
+        t = 2 * math.pi * i / 160
+        pts.append((size * k / 2 + 16 * math.sin(t) ** 3 * width * k / 34,
+                    size * k / 2 - (13 * math.cos(t) - 5 * math.cos(2 * t) - 2 * math.cos(3 * t) - math.cos(4 * t)) * width * k / 34))
+    d.line(pts + pts[:2], fill=color + (255,), width=max(2, int(width / 20 * k)), joint="curve")
+    small = big.resize((size, size), Image.LANCZOS)
+    img.paste(small, (int(cx - size / 2), int(cy - size / 2)), small)
 
 
-def g_leaf(d, x, y, angle, length, width):
-    pts = [(t * length, math.sin(math.pi * t) * width) for t in [i / 20 for i in range(21)]]
-    pts += [(t * length, -math.sin(math.pi * t) * width) for t in [(20 - i) / 20 for i in range(21)]]
-    a = math.radians(angle)
-    d.polygon([(x + u * math.cos(a) - v * math.sin(a), y + u * math.sin(a) + v * math.cos(a)) for u, v in pts],
-              fill=G_LEAF, outline=G_LEAF_EDGE)
-
-
-def g_rose(d, cx, cy, r, line):
-    palette = [(74, 8, 22), (98, 12, 30), (126, 18, 42), (152, 26, 56)]
-    for (scale, n, rot), color in zip([(1.0, 6, 0), (0.78, 5, 20), (0.56, 4, 42), (0.34, 3, 12)], palette):
-        rr = r * scale
-        for j in range(n):
-            a = math.radians(rot + j * 360 / n)
-            ex, ey, pr = cx + math.cos(a) * rr * 0.44, cy + math.sin(a) * rr * 0.44, rr * 0.58
-            d.ellipse((ex - pr, ey - pr, ex + pr, ey + pr), fill=color, outline=G_CRIMSON_DARK, width=line)
-            d.arc((ex - pr * .7, ey - pr * .7, ex + pr * .7, ey + pr * .7), math.degrees(a) + 200, math.degrees(a) + 290,
-                  fill=(196, 70, 92), width=line)
-    d.ellipse((cx - r * .11, cy - r * .11, cx + r * .11, cy + r * .11), fill=G_CRIMSON_DARK)
-
-
-def g_corner(d, ax, ay, sx, sy):
-    def at(dx, dy):
-        return ax + sx * dx * G_SS, ay + sy * dy * G_SS
-    base = math.degrees(math.atan2(sy, sx))
-    for ang, ln, wd in ((-40, 118, 17), (0, 140, 19), (40, 118, 17)):
-        x, y = at(54, 54)
-        g_leaf(d, x, y, base + ang, ln * G_SS, wd * G_SS)
-    for dx, dy, r in ((52, 52, 56), (132, 34, 36), (34, 132, 36)):
-        x, y = at(dx, dy)
-        g_rose(d, x, y, r * G_SS, G_SS)
-
-
-def g_base():
-    """Background + border + corner roses. Drawn once (about 0.2s), then reused for every card."""
-    global _G_BASE
-    if _G_BASE is None:
-        size = (G_SIZE * G_SS, G_SIZE * G_SS)
-        mask = Image.radial_gradient("L").resize(size, Image.BICUBIC)
-        img = Image.composite(Image.new("RGB", size, G_EDGE), Image.new("RGB", size, G_CENTER), mask).convert("RGBA")
-        d = ImageDraw.Draw(img)
-        d.rounded_rectangle((22 * G_SS, 22 * G_SS, (G_SIZE - 22) * G_SS, (G_SIZE - 22) * G_SS), radius=22 * G_SS,
-                            outline=G_SILVER, width=3 * G_SS)
-        d.rounded_rectangle((34 * G_SS, 34 * G_SS, (G_SIZE - 34) * G_SS, (G_SIZE - 34) * G_SS), radius=14 * G_SS,
-                            outline=G_SILVER_DIM, width=G_SS)
-        edge = G_SIZE * G_SS
-        for ax, ay, sx, sy in ((0, 0, 1, 1), (edge, 0, -1, 1), (0, edge, 1, -1), (edge, edge, -1, -1)):
-            g_corner(d, ax, ay, sx, sy)
-        _G_BASE = img.resize((G_SIZE, G_SIZE), Image.LANCZOS)
-    return _G_BASE
-
-
-def g_avatar(raw, size):
-    """Round avatar with a thin crimson ring. No avatar -> a dark silhouette."""
+def f_avatar(img, cx, cy, r, raw):
+    """Round avatar with a thin light ring. No picture -> a dark silhouette."""
     k = 3
-    total = (size + 20) * k
-    canvas = Image.new("RGBA", (total, total), (0, 0, 0, 0))
+    total = (r + 4) * 2
+    canvas = Image.new("RGBA", (total * k, total * k), (0, 0, 0, 0))
     d = ImageDraw.Draw(canvas)
-    d.ellipse((0, 0, total - 1, total - 1), fill=G_CRIMSON)
-    d.ellipse((4 * k, 4 * k, total - 4 * k - 1, total - 4 * k - 1), fill=G_EDGE)
-    inner = size * k
+    d.ellipse((0, 0, total * k - 1, total * k - 1), fill=(190, 190, 192, 255))
+    inner = (r - 2) * 2
+    d.ellipse((3 * k, 3 * k, total * k - 3 * k - 1, total * k - 3 * k - 1), fill=(24, 24, 26, 255))
     im = None
     if raw:
         try:
-            im = Image.open(io.BytesIO(raw)).convert("RGBA").resize((inner, inner), Image.LANCZOS)
+            im = Image.open(io.BytesIO(raw)).convert("RGBA").resize((inner * k, inner * k), Image.LANCZOS)
         except Exception:
             im = None
     if im is None:
-        im = Image.new("RGBA", (inner, inner))
+        im = Image.new("RGBA", (inner * k, inner * k), (42, 42, 46, 255))
         g = ImageDraw.Draw(im)
-        for y in range(inner):
-            t = y / inner
-            g.line([(0, y), (inner, y)], fill=(int(46 - 28 * t), int(22 - 12 * t), int(32 - 18 * t), 255))
-        g.ellipse((inner * .34, inner * .20, inner * .66, inner * .52), fill=(120, 104, 114, 255))
-        g.ellipse((inner * .16, inner * .58, inner * .84, inner * 1.2), fill=(120, 104, 114, 255))
-    m = Image.new("L", (inner, inner), 0)
-    ImageDraw.Draw(m).ellipse((0, 0, inner - 1, inner - 1), fill=255)
-    canvas.paste(im, (10 * k, 10 * k), m)
-    return canvas.resize((size + 20, size + 20), Image.LANCZOS)
+        n = inner * k
+        g.ellipse((n * .34, n * .20, n * .66, n * .52), fill=(110, 110, 116, 255))
+        g.ellipse((n * .16, n * .58, n * .84, n * 1.2), fill=(110, 110, 116, 255))
+    m = Image.new("L", im.size, 0)
+    ImageDraw.Draw(m).ellipse((0, 0, im.size[0] - 1, im.size[1] - 1), fill=255)
+    canvas.paste(im, ((total * k - im.size[0]) // 2, (total * k - im.size[1]) // 2), m)
+    small = canvas.resize((total, total), Image.LANCZOS)
+    img.paste(small, (int(cx - total / 2), int(cy - total / 2)), small)
 
 
-def g_short(name, n=14):
+def f_short(name, n=13):
     name = (name or "unknown").strip() or "unknown"
     return name if len(name) <= n else name[: n - 1] + "…"
 
 
-def g_put(d, x, y, text, font, fill):
-    try:
-        d.text((x, y), text, font=font, fill=fill, anchor="ms")
-    except Exception:   # the bitmap fallback font has no anchors
-        d.text((x - d.textlength(text, font=font) / 2, y - 24), text, font=font, fill=fill)
-
-
-def g_fit(d, text, max_w, start, weight=None, floor=34):
-    size = start
-    while size > floor:
-        f = g_font("italic", size, weight)
-        if d.textlength(text, font=f) <= max_w:
-            return f
-        size -= 4
-    return g_font("italic", floor, weight)
-
-
-def render_goth_card(name_a, name_b, avatar_a, avatar_b, score, tagline, label_a=None, label_b=None):
-    """PNG bytes. Dark, simple, wedding-invitation layout. Avatars may be None."""
-    img = g_base().copy()
+def render_forest_card(name_a, name_b, avatar_a, avatar_b, score, tagline):
+    """JPEG bytes: 'Match Results' card on the forest photo, laid out like the reference picture."""
+    img = forest_bg().copy()
     d = ImageDraw.Draw(img)
+    W_, H_ = img.size                       # 1100 x 825
+    cx = W_ / 2
 
-    g_put(d, 450, 122, "you are cordially invited to the wedding of", g_font("italic", 26), G_ASH)
-    na, nb = g_short(name_a), g_short(name_b)
-    f_name = g_fit(d, max(na, nb, key=len), 340, 92, 700)
-    g_put(d, 450, 270, na, f_name, G_BONE)
-    if label_a:
-        g_put(d, 450, 314, f"—  {label_a.lower()}  —", g_font("italic", 23), G_ASH)
-    g_put(d, 450, 382, "and", g_font("italic", 30), G_CRIMSON)
-    g_put(d, 450, 480, nb, f_name, G_BONE)
-    if label_b:
-        g_put(d, 450, 524, f"—  {label_b.lower()}  —", g_font("italic", 23), G_ASH)
+    title_font = card_font("regular", 80)
+    for size in range(80, 30, -2):          # fit the title to ~44% of the width
+        title_font = card_font("regular", size)
+        if d.textlength("Match Results", font=title_font) <= W_ * 0.44:
+            break
+    ts = getattr(title_font, "size", 64)
+    mid_font, name_font, tag_font = card_font("regular", int(ts * .56)), card_font("regular", int(ts * .58)), card_font("italic", int(ts * .44))
 
-    for cx, raw in ((150, avatar_a), (750, avatar_b)):
-        av = g_avatar(raw, 190)
-        img.paste(av, (cx - av.width // 2, 372 - av.height // 2), av)
+    f_text(d, cx, 169, "Match Results", title_font, F_TITLE)
 
-    d.line([(300, 588), (430, 588)], fill=G_SILVER_DIM, width=2)
-    d.line([(470, 588), (600, 588)], fill=G_SILVER_DIM, width=2)
-    heart = g_heart_img(18, G_CRIMSON)
-    img.paste(heart, (441, 579), heart)
+    na, nb = f_short(name_a), f_short(name_b)       # "A and B" with B in red
+    parts = [(na, F_TEXT), (" and ", F_TEXT), (nb, F_RED)]
+    total = sum(d.textlength(t, font=mid_font) for t, _ in parts)
+    x = cx - total / 2
+    for t, col in parts:
+        try:
+            d.text((x, 224), t, font=mid_font, fill=col, anchor="ls")
+        except Exception:
+            d.text((x, 200), t, font=mid_font, fill=col)
+        x += d.textlength(t, font=mid_font)
 
-    g_put(d, 450, 640, "compatibility", g_font("italic", 24), G_ASH)
-    g_put(d, 450, 722, f"{score}%", g_font("regular", 88, 700), G_CRIMSON)
-    x0, x1, y0 = 270, 630, 760
-    d.rounded_rectangle((x0, y0, x1, y0 + 8), radius=4, fill=(40, 30, 36))
-    if score > 0:
-        d.rounded_rectangle((x0, y0, x0 + int((x1 - x0) * min(score, 100) / 100), y0 + 8), radius=4, fill=G_CRIMSON)
-    g_put(d, 450, 822, tagline.lower(), g_font("italic", 26), G_BONE)
+    label, pct = "Compatibility: ", f"{score}%"
+    total = d.textlength(label, font=mid_font) + d.textlength(pct, font=mid_font)
+    x = cx - total / 2
+    for t, col in ((label, F_TEXT), (pct, F_RED)):
+        try:
+            d.text((x, 272), t, font=mid_font, fill=col, anchor="ls")
+        except Exception:
+            d.text((x, 248), t, font=mid_font, fill=col)
+        x += d.textlength(t, font=mid_font)
+
+    f_line(img, 301, 163, 935)
+    f_avatar(img, 347, 441, 107, avatar_a)
+    f_avatar(img, 751, 441, 107, avatar_b)
+    f_heart(img, 550, 448, 64, F_RED)
+    f_text(d, 349, 600, na, name_font, (232, 232, 232))
+    f_text(d, 758, 600, nb, name_font, (232, 232, 232))
+    f_line(img, 670, 130, 970)
+    f_text(d, cx, 722, tagline, tag_font, F_GREY)
 
     out = io.BytesIO()
-    img.convert("RGB").save(out, format="PNG", compress_level=6)
+    img.save(out, format="JPEG", quality=90)
     return out.getvalue()
 
 
@@ -1686,35 +1652,18 @@ async def fetch_avatar(member):
         return None
 
 
-def card_style(guild_id):
-    return "goth" if get_setting(guild_id, "card_style", "classic") == "goth" else "classic"
-
-
-def card_labels(guild, a, b):
-    """(first, second, label_first, label_second). With male/female roles set, the bride comes first."""
-    male_role, female_role = gender_roles(guild)
-    if male_role and female_role:
-        a_f, a_m = female_role in a.roles, male_role in a.roles
-        b_f, b_m = female_role in b.roles, male_role in b.roles
-        if a_f and not a_m and b_m and not b_f:
-            return a, b, "bride", "groom"
-        if b_f and not b_m and a_m and not a_f:
-            return b, a, "bride", "groom"
-    return a, b, None, None
-
-
-async def build_card(first, second, score, tagline, label_a, label_b, style):
-    """PNG bytes, or None. Never raises, so a broken picture can't crash the command."""
+async def build_card(first, second, score, tagline):
+    """(bytes, filename) or None. Never raises, so a broken picture can't crash the command."""
     if not PIL_OK:
         return None
     try:
         async with render_slots:
             av_a, av_b = await asyncio.gather(fetch_avatar(first), fetch_avatar(second))
-            if style == "goth":
-                job = lambda: render_goth_card(first.display_name, second.display_name, av_a, av_b, score, tagline, label_a, label_b)
-            else:
-                job = lambda: render_match_card(first.display_name, second.display_name, av_a, av_b, score, tagline)
-            return await asyncio.wait_for(asyncio.to_thread(job), timeout=15)
+            if os.path.exists(CARD_BG):
+                job, name = (lambda: render_forest_card(first.display_name, second.display_name, av_a, av_b, score, tagline)), "match.jpg"
+            else:   # background file not uploaded yet: the older purple card
+                job, name = (lambda: render_match_card(first.display_name, second.display_name, av_a, av_b, score, tagline)), "match.png"
+            return await asyncio.wait_for(asyncio.to_thread(job), timeout=15), name
     except Exception as exc:
         print(f"[match card] failed, sending plain text: {exc!r}")
         return None
@@ -1742,14 +1691,14 @@ def compute_match(guild, a, b, score=None, record=True):
     return score, shared, tagline
 
 
-async def match_payload(guild, a, b, requester, score=None, style=None, record=True):
+async def match_payload(guild, a, b, requester, score=None, record=True):
     """kwargs for ctx.send: ONE picture with the two mentions on top, no embed (plain text if the picture fails)."""
     score, shared, tagline = compute_match(guild, a, b, score, record)
-    first, second, label_a, label_b = card_labels(guild, a, b)
-    png = await build_card(first, second, score, tagline, label_a, label_b, style or card_style(guild.id))
-    text = f"{first.mention} ❤️ {second.mention}"
-    if png:
-        return {"content": text, "file": discord.File(io.BytesIO(png), filename="match.png")}
+    card = await build_card(a, b, score, tagline)
+    text = f"{a.mention} ❤️ {b.mention}"
+    if card:
+        data, filename = card
+        return {"content": text, "file": discord.File(io.BytesIO(data), filename=filename)}
     return {"content": f"{text}\ncompatibility **{score}%** · *{tagline.lower()}*"}
 
 
@@ -1769,35 +1718,6 @@ async def findmatch(ctx, mode: str = None):
         payload = await match_payload(ctx.guild, a, b, ctx.author)
     mentions = discord.AllowedMentions(users=True) if ping else discord.AllowedMentions.none()
     await ctx.send(allowed_mentions=mentions, **payload)
-
-
-@bot.command(name="cardstyle")
-@is_bot_owner()
-@commands.guild_only()
-async def cardstyle(ctx, style: str = None):
-    """Owner only: ,cardstyle classic|goth -> the look of the findmatch picture"""
-    if (style or "").lower() not in ("classic", "goth"):
-        return await say(ctx, f"the card style is **{card_style(ctx.guild.id)}**.\n`,cardstyle goth` · `,cardstyle classic`\n"
-                              "see one first with `,cardpreview goth`.", title="🖤 card style")
-    set_setting(ctx.guild.id, "card_style", style.lower())
-    await say(ctx, f"findmatch now uses the **{style.lower()}** card.", title="🖤 card style")
-
-
-@bot.command(name="cardpreview")
-@is_bot_owner()
-@commands.guild_only()
-@commands.cooldown(1, 8, commands.BucketType.user)
-async def cardpreview(ctx, style: str = "goth"):
-    """Owner only: ,cardpreview goth|classic -> a sample card with you and a random member (changes nothing)"""
-    style = style.lower()
-    if style not in ("classic", "goth"):
-        return await say(ctx, "use `,cardpreview goth` or `,cardpreview classic`.", title="🖤 card style")
-    others = [m for m in ctx.guild.members if not m.bot and m.id != ctx.author.id]
-    if not others:
-        return await say(ctx, "i need at least one other member for a sample.")
-    async with ctx.typing():
-        payload = await match_payload(ctx.guild, ctx.author, random.choice(others), ctx.author, style=style, record=False)
-    await ctx.send(allowed_mentions=discord.AllowedMentions.none(), **payload)
 
 
 # ====================== custom meter commands (,command add randi) ======================
