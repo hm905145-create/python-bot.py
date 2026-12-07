@@ -36,7 +36,7 @@ DEFAULT_CURRENCY = "sob"
 PER_PAGE = 10
 VIEW_TIMEOUT = 120
 START_TIME = time.time()
-BOT_VERSION = "v14"                               # shown in ,ping / ,help / startup log
+BOT_VERSION = "v15"                              # shown in ,ping / ,help / startup log
 DEFAULT_SOB_EMOJI = os.getenv("SOB_EMOJI", "ð­")  # earns sob even before ,sob set
 
 # automatic backups: the bot stores its database in a private Discord channel and
@@ -214,12 +214,12 @@ CREATE TABLE IF NOT EXISTS whitelist (
     guild_id INTEGER, user_id INTEGER, command TEXT, PRIMARY KEY (guild_id, user_id, command));
 CREATE TABLE IF NOT EXISTS badwords (
     guild_id INTEGER, word TEXT, PRIMARY KEY (guild_id, word));
-CREATE TABLE IF NOT EXISTS family_parents (
-    guild_id INTEGER NOT NULL, parent_id INTEGER NOT NULL, child_id INTEGER NOT NULL,
-    PRIMARY KEY (guild_id, parent_id, child_id));
 CREATE TABLE IF NOT EXISTS marriages (
-    guild_id INTEGER NOT NULL, user_id INTEGER NOT NULL, spouse_id INTEGER NOT NULL,
-    PRIMARY KEY (guild_id, user_id));
+    guild_id INTEGER, user_a INTEGER, user_b INTEGER, since INTEGER,
+    PRIMARY KEY (guild_id, user_a, user_b));
+CREATE TABLE IF NOT EXISTS parents (
+    guild_id INTEGER, child_id INTEGER, parent_id INTEGER, since INTEGER,
+    PRIMARY KEY (guild_id, child_id, parent_id));
 """
 
 BUILTIN_ALIASES = {"set steal": "setsteal", "set gender": "setgenderroles"}
@@ -258,13 +258,17 @@ migrate_old()
 def db_is_empty():
     """True for a brand-new database (nothing to lose by restoring a backup over it)."""
     for table in ("wallets", "earn_log", "reacted", "rate_commands", "aliases", "marks",
-                  "announce", "guild_settings", "steal_cd", "whitelist", "badwords", "forces", "curses", "steal_stats", "family_parents", "marriages"):
+                  "announce", "guild_settings", "steal_cd", "whitelist", "badwords", "forces", "curses", "steal_stats",
+                  "marriages", "parents"):
         if db.execute(f"SELECT 1 FROM {table} LIMIT 1").fetchone():
             return False
     if db.execute("SELECT 1 FROM currencies WHERE name != ? OR emoji IS NOT NULL LIMIT 1",
                   (DEFAULT_CURRENCY,)).fetchone():
         return False
     return True
+
+
+STARTUP_EMPTY = db_is_empty()   # measured once, before the bot sees any event: did this run start with a blank database?
 
 
 def norm(emoji):
@@ -514,7 +518,9 @@ last_active = {}      # (guild_id, user_id) -> last message time (used by findma
 recent_matches = {}   # (guild_id, user_id) -> last few partners
 background = set()
 rstats = {"seen": 0, "counted": 0, "last": "nothing yet"}   # for ,sob debug
-backup_state = {"channel_id": 0, "last_ts": 0, "last_changes": -1, "restored": False, "note": "not checked yet"}
+backup_state = {"channel_id": 0, "last_ts": 0, "last_changes": -1, "restored": False, "note": "not checked yet",
+                "settled": False,   # True once we know whether an older backup had to be loaded; no backup is uploaded before that
+                "retry_at": 0}
 
 
 def note(reason):
@@ -602,39 +608,72 @@ def restore_from_bytes(data):
     return True
 
 
-async def restore_if_needed():
-    """On start: if the database is brand new, load the newest backup that is not damaged."""
-    channel = await find_backup_channel()
+def settle(note_text):
+    backup_state["settled"] = True
+    backup_state["note"] = note_text
+    backup_state["last_changes"] = db.total_changes
+    print(f"[backup] {note_text}")
+
+
+async def restore_if_needed(channel=None):
+    """Decides, once per run, whether the database has to be loaded from the newest good backup.
+
+    Returns True when that is settled. Returns False when Discord hiccuped and we couldn't find out yet:
+    until it's settled NO backup is uploaded, so a blank database can never push the good backups out.
+    The backup loop keeps trying until it works."""
+    if backup_state["settled"] and backup_state["channel_id"]:
+        return True
     if channel is None:
-        backup_state["note"] = f"no backup channel (run ,backup setup or create a private #{BACKUP_CHANNEL_NAME})"
+        try:
+            channel = await find_backup_channel()
+        except Exception as exc:
+            backup_state["note"] = f"couldn't look for the backup channel yet ({exc!r}), trying again"
+            print(f"[backup] {backup_state['note']}")
+            return False
+    if channel is not None:
+        backup_state["channel_id"] = channel.id
+    if backup_state["settled"]:
+        return True
+    if not STARTUP_EMPTY:
+        settle("database already has data, nothing to restore")
+        return True
+    if channel is None:
+        backup_state["note"] = (f"no backup channel found yet (run ,backup setup or create a private "
+                                f"#{BACKUP_CHANNEL_NAME}), still looking")
         print(f"[backup] {backup_state['note']}")
-        return
-    backup_state["channel_id"] = channel.id
-    if not db_is_empty():
-        backup_state["note"] = "database already has data, nothing to restore"
-        return
-    backups = await list_backups(channel)
+        return False
+    try:
+        backups = await list_backups(channel)
+    except Exception as exc:
+        backup_state["note"] = f"couldn't read the backup channel yet ({exc!r}), trying again"
+        print(f"[backup] {backup_state['note']}")
+        return False
     if not backups:
-        backup_state["note"] = "backup channel found, no backup in it yet"
-        return
+        settle("backup channel found, no backup in it yet")
+        return True
     for msg, att in backups:   # newest first, skip damaged ones
         try:
             data = await att.read()
-        except discord.HTTPException:
+        except Exception:
             continue
-        if restore_from_bytes(data):
+        try:
+            good = restore_from_bytes(data)
+        except Exception:
+            traceback.print_exc()
+            good = False
+        if good:
             backup_state["restored"] = True
-            backup_state["note"] = f"restored from the backup made <t:{int(msg.created_at.timestamp())}:R>"
-            print("[backup] restored the database from the latest good backup")
-            return
-    backup_state["note"] = "found backups but none could be restored"
+            settle(f"restored from the backup made <t:{int(msg.created_at.timestamp())}:R>")
+            return True
+    backup_state["note"] = "found backups but couldn't load one yet, trying again (nothing is overwritten meanwhile)"
     print(f"[backup] {backup_state['note']}")
+    return False
 
 
 async def do_backup(force=False):
     """Upload a copy of the database to the backup channel (only if something changed)."""
-    if not backup_state["channel_id"]:
-        return False
+    if not backup_state["channel_id"] or not backup_state["settled"]:
+        return False   # not set up, or still checking for an older backup first
     if not force:
         if db.total_changes == backup_state["last_changes"]:
             return False
@@ -674,7 +713,12 @@ async def do_backup(force=False):
 @tasks.loop(seconds=15)
 async def backup_loop():
     try:
-        await do_backup()
+        now = time.time()
+        if (not backup_state["settled"] or not backup_state["channel_id"]) and now >= backup_state["retry_at"]:
+            await restore_if_needed()   # still checking for an older backup / still looking for the channel
+            backup_state["retry_at"] = now + (60 if backup_state["channel_id"] else 600)
+        if backup_state["settled"]:
+            await do_backup()
     except Exception:
         traceback.print_exc()
 
@@ -1903,6 +1947,532 @@ async def marks(ctx):
     await say(ctx, text[:4000], title="Marked users")
 
 
+# ====================== family: tree / marry / adopt / divorce / flee ======================
+# Everything lives in two small tables (marriages, parents) inside the same database, so it is
+# saved by the automatic backups and survives redeploys just like balances and leaderboards.
+MAX_PARENTS = 2          # a person can have two parents at most
+TREE_MAX_KIDS = 6        # the picture shows this many children, then "+N more"
+TREE_PINK, TREE_BG, TREE_GREY = (255, 92, 160), (24, 17, 33), (66, 66, 72)
+pending = set()          # open confirmations, so one person can't stack the same question
+
+
+def get_partner(gid, uid):
+    row = db.execute("SELECT user_a, user_b FROM marriages WHERE guild_id=? AND (user_a=? OR user_b=?)",
+                     (gid, uid, uid)).fetchone()
+    if not row:
+        return None
+    return row[1] if row[0] == uid else row[0]
+
+
+def get_parents(gid, uid):
+    return [r[0] for r in db.execute(
+        "SELECT parent_id FROM parents WHERE guild_id=? AND child_id=? ORDER BY since, parent_id", (gid, uid))]
+
+
+def get_children(gid, uid):
+    return [r[0] for r in db.execute(
+        "SELECT child_id FROM parents WHERE guild_id=? AND parent_id=? ORDER BY since, child_id", (gid, uid))]
+
+
+def is_ancestor(gid, anc, uid):
+    """True if `anc` is a parent, grandparent, ... of `uid` (the seen-set keeps this safe even if data ever looped)."""
+    seen, todo = {uid}, [uid]
+    while todo:
+        for p in get_parents(gid, todo.pop()):
+            if p == anc:
+                return True
+            if p not in seen:
+                seen.add(p)
+                todo.append(p)
+    return False
+
+
+def marry_problem(gid, a, b):
+    """Why a and b can't marry (text with mentions), or None."""
+    if a == b:
+        return "You can't marry yourself."
+    if is_ancestor(gid, a, b) or is_ancestor(gid, b, a) or set(get_parents(gid, a)) & set(get_parents(gid, b)):
+        return "You can't marry your own family."
+    pa, pb = get_partner(gid, a), get_partner(gid, b)
+    if pa:
+        return f"<@{a}> is already married to <@{pa}>."
+    if pb:
+        return f"<@{b}> is already married to <@{pb}>."
+    return None
+
+
+def adopt_problem(gid, parent, child, ignore_cap=False):
+    """Why `parent` can't adopt `child` (text with mentions), or None."""
+    if parent == child:
+        return "You can't adopt yourself."
+    if parent in get_parents(gid, child):
+        return f"<@{child}> is already <@{parent}>'s child."
+    if get_partner(gid, parent) == child:
+        return f"<@{parent}> can't adopt their own partner."
+    if is_ancestor(gid, child, parent):
+        return "That would make a family loop."
+    if not ignore_cap and len(get_parents(gid, child)) >= MAX_PARENTS:
+        return f"<@{child}> already has {MAX_PARENTS} parents."
+    return None
+
+
+def do_marry(gid, a, b):
+    lo, hi = sorted((a, b))
+    with db:
+        db.execute("INSERT OR IGNORE INTO marriages VALUES (?, ?, ?, ?)", (gid, lo, hi, int(time.time())))
+
+
+def end_marriage(gid, uid):
+    """Ends uid's marriage and returns the ex-partner (None if they weren't married)."""
+    partner = get_partner(gid, uid)
+    if partner is None:
+        return None
+    with db:
+        db.execute("DELETE FROM marriages WHERE guild_id=? AND (user_a=? OR user_b=?)", (gid, uid, uid))
+    return partner
+
+
+def add_parents(gid, parent, child, force=False):
+    """`parent` (and their partner, if they have one) become parents of `child`, up to MAX_PARENTS.
+    force=True makes room for `parent` by dropping the child's oldest parent. Returns who was linked."""
+    ids = [parent]
+    partner = get_partner(gid, parent)
+    if partner and partner != child and not is_ancestor(gid, child, partner):
+        ids.append(partner)
+    linked = []
+    with db:
+        have = get_parents(gid, child)
+        for pid in ids:
+            if pid in have:
+                continue
+            if len(have) >= MAX_PARENTS:
+                if not (force and pid == parent):
+                    continue
+                oldest = have.pop(0)
+                db.execute("DELETE FROM parents WHERE guild_id=? AND child_id=? AND parent_id=?", (gid, child, oldest))
+            db.execute("INSERT OR IGNORE INTO parents VALUES (?, ?, ?, ?)", (gid, child, pid, int(time.time())))
+            have.append(pid)
+            linked.append(pid)
+    return linked
+
+
+def leave_parents(gid, uid):
+    with db:
+        return db.execute("DELETE FROM parents WHERE guild_id=? AND child_id=?", (gid, uid)).rowcount
+
+
+def family_of(gid, uid):
+    return {"parents": get_parents(gid, uid)[:MAX_PARENTS], "partner": get_partner(gid, uid),
+            "kids": get_children(gid, uid)}
+
+
+def tree_text(gid, uid):
+    """Plain-text version of the tree (used if the picture can't be drawn)."""
+    fam = family_of(gid, uid)
+    lines = []
+    if fam["parents"]:
+        lines.append("**parents:** " + " ".join(f"<@{p}>" for p in fam["parents"]))
+    if fam["partner"]:
+        lines.append(f"**partner:** <@{fam['partner']}>")
+    if fam["kids"]:
+        more = len(fam["kids"]) - 25
+        lines.append("**children:** " + " ".join(f"<@{k}>" for k in fam["kids"][:25]) + (f" +{more} more" if more > 0 else ""))
+    return "\n".join(lines)
+
+
+def render_tree_card(title, parents, you, partner, kids, extra):
+    """PNG bytes of the family tree. Each person is {"name", "avatar" (bytes or None), "role"}."""
+    S = 2                                         # drawn at 2x and shrunk at the end so the circles are smooth
+    D, CW, LABEL, BUS, DROP = 96 * S, 132 * S, 50 * S, 18 * S, 30 * S
+    ROW = D + LABEL + BUS + DROP
+    PAD, TOP = 36 * S, 78 * S
+    couple = [you] + ([partner] if partner else [])
+    rows = [r for r in (parents, couple, kids) if r]
+    W = max(max(len(r) for r in rows) * CW + 2 * PAD, 580 * S)
+    H = TOP + (len(rows) - 1) * ROW + D + LABEL + PAD + (26 * S if extra else 0)
+
+    img = Image.new("RGBA", (W, H), TREE_BG + (255,))
+    d = ImageDraw.Draw(img)
+    f_title, f_name, f_role = _font(26 * S, True), _font(15 * S, True), _font(12 * S, True)
+    _centered(d, W / 2, 26 * S, title, f_title, TREE_PINK)
+
+    p_row = 0 if parents else None
+    c_row = 1 if parents else 0
+    k_row = c_row + 1 if kids else None
+
+    def cy_of(i):
+        return TOP + D / 2 + i * ROW
+
+    def bus_y(i):
+        return cy_of(i) + D / 2 + LABEL + BUS
+
+    def below_label(i):
+        return cy_of(i) + D / 2 + LABEL - 6 * S
+
+    def xs(n):
+        return [W / 2 - n * CW / 2 + CW / 2 + i * CW for i in range(n)]
+
+    def line(x1, y1, x2, y2):
+        d.line((x1, y1, x2, y2), fill=TREE_PINK, width=3 * S)
+
+    couple_x = xs(len(couple))
+    link_y = cy_of(c_row)
+    if p_row is not None:                                      # parents -> you
+        px, by = xs(len(parents)), bus_y(p_row)
+        for x in px:
+            line(x, below_label(p_row), x, by)
+        if len(px) > 1:
+            line(px[0], by, px[-1], by)
+        line(W / 2, by, W / 2, link_y if partner else link_y - D / 2 - 2 * S)
+    if partner:                                                # you - partner
+        line(couple_x[0], link_y, couple_x[1], link_y)
+    if k_row is not None:                                      # you (+ partner) -> children
+        kx, by = xs(len(kids)), bus_y(c_row)
+        line(W / 2, link_y if partner else below_label(c_row), W / 2, by)
+        if len(kx) > 1:
+            line(kx[0], by, kx[-1], by)
+        for x in kx:
+            line(x, by, x, cy_of(k_row) - D / 2)
+
+    def node(cx, cy, person):
+        r, ring = D // 2, 4 * S
+        d.ellipse((cx - r - ring, cy - r - ring, cx + r + ring, cy + r + ring), fill=TREE_PINK)
+        d.ellipse((cx - r, cy - r, cx + r, cy + r), fill=TREE_GREY)
+        if person.get("avatar"):
+            try:
+                Image.open(io.BytesIO(person["avatar"])).verify()
+                av = _circle_avatar(person["avatar"], D)
+                img.paste(av, (int(cx - r), int(cy - r)), av)
+            except Exception:
+                pass                                           # unreadable avatar: plain grey circle
+        _centered(d, cx, cy + r + 10 * S, _short(person["name"], 12), f_name, (235, 235, 240))
+        _centered(d, cx, cy + r + 34 * S, person["role"], f_role, TREE_PINK)
+
+    if p_row is not None:
+        for x, person in zip(xs(len(parents)), parents):
+            node(x, cy_of(p_row), person)
+    for x, person in zip(couple_x, couple):
+        node(x, link_y, person)
+    if k_row is not None:
+        for x, person in zip(xs(len(kids)), kids):
+            node(x, cy_of(k_row), person)
+        if extra:
+            _centered(d, W / 2, cy_of(k_row) + D / 2 + LABEL + 4 * S, f"+{extra} more", f_name, TREE_PINK)
+
+    out = io.BytesIO()
+    img.convert("RGB").resize((W // S, H // S), Image.LANCZOS).save(out, format="PNG", optimize=True)
+    return out.getvalue()
+
+
+async def build_tree_card(guild, target):
+    """PNG bytes or None. Never raises, so a broken picture can't crash the command."""
+    if not PIL_OK:
+        return None
+    try:
+        fam = family_of(guild.id, target.id)
+        kids = fam["kids"][:TREE_MAX_KIDS]
+        extra = len(fam["kids"]) - len(kids)
+
+        async def person(uid, role):
+            m = target if uid == target.id else (guild.get_member(uid) or bot.get_user(uid))
+            if m is None:   # left the server / unknown: shown like "User 155744..."
+                return {"name": f"User {str(uid)[:6]}...", "avatar": None, "role": role}
+            return {"name": m.display_name, "avatar": await fetch_avatar(m), "role": role}
+
+        jobs = [person(u, "Parent") for u in fam["parents"]] + [person(target.id, "You")]
+        if fam["partner"]:
+            jobs.append(person(fam["partner"], "Partner"))
+        jobs += [person(u, "Child") for u in kids]
+        async with render_slots:
+            nodes = list(await asyncio.gather(*jobs))
+            n_par = len(fam["parents"])
+            parents, you, rest = nodes[:n_par], nodes[n_par], nodes[n_par + 1:]
+            partner = rest.pop(0) if fam["partner"] else None
+            title = f"{_short(target.display_name, 16)}'s Family Tree"
+            return await asyncio.wait_for(
+                asyncio.to_thread(render_tree_card, title, parents, you, partner, rest, extra), timeout=15)
+    except Exception as exc:
+        print(f"[family tree] picture failed, sending text instead: {exc!r}")
+        return None
+
+
+class ConfirmView(discord.ui.View):
+    """â Yes / â No buttons. Only `yes_ids` can press Yes and only `no_ids` can press No.
+    on_yes() does the work (re-checking the rules, since time has passed) and returns the embed to show."""
+
+    def __init__(self, yes_ids, no_ids, on_yes, *, key=None, cancel_embed=None, expired_embed=None):
+        super().__init__(timeout=60)
+        self.yes_ids = set(yes_ids)
+        self.no_ids = set(no_ids) | self.yes_ids
+        self.on_yes = on_yes
+        self.cancel_embed = cancel_embed or emb("cancelled.", title="â cancelled")
+        self.expired_embed = expired_embed or emb("no answer, so nothing happened.", title="â expired")
+        self.key, self.message, self.done = key, None, False
+        if key:
+            pending.add(key)
+
+    def release(self):
+        pending.discard(self.key)
+
+    async def deny(self, interaction):
+        try:
+            await interaction.response.send_message(embed=emb("this isn't for you."), ephemeral=True)
+        except discord.HTTPException:
+            pass
+
+    async def finish(self, interaction, make_embed):
+        if self.done:   # a double click: ignore the second one
+            try:
+                await interaction.response.defer()
+            except discord.HTTPException:
+                pass
+            return
+        self.done = True
+        self.release()
+        self.stop()
+        try:
+            embed = make_embed()
+        except Exception:
+            traceback.print_exc()
+            embed = emb("something went wrong, try again in a moment.")
+        try:
+            await interaction.response.edit_message(embed=embed, view=None)
+        except discord.HTTPException:
+            traceback.print_exc()
+
+    @discord.ui.button(label="Yes", emoji="â", style=discord.ButtonStyle.success)
+    async def yes(self, interaction: discord.Interaction, button: discord.ui.Button):
+        if interaction.user.id not in self.yes_ids:
+            return await self.deny(interaction)
+        await self.finish(interaction, self.on_yes)
+
+    @discord.ui.button(label="No", emoji="â", style=discord.ButtonStyle.danger)
+    async def no(self, interaction: discord.Interaction, button: discord.ui.Button):
+        if interaction.user.id not in self.no_ids:
+            return await self.deny(interaction)
+        await self.finish(interaction, lambda: self.cancel_embed)
+
+    async def on_timeout(self):
+        self.release()
+        if self.done or self.message is None:
+            return
+        self.done = True
+        try:
+            await self.message.edit(embed=self.expired_embed, view=None)
+        except discord.HTTPException:
+            pass
+
+    async def on_error(self, interaction, error, item):
+        traceback.print_exception(type(error), error, error.__traceback__)
+        self.release()
+
+
+async def send_confirm(ctx, embed, view, content=None):
+    try:
+        view.message = await ctx.send(content=content, embed=embed, view=view)
+    except Exception:
+        view.release()   # nothing was posted, so don't leave this person blocked
+        raise
+
+
+async def pick_member(ctx, text):
+    """The member named in `text`, or None after telling the user why (the 'Missing User' embed)."""
+    tokens = (text or "").split()
+    if not tokens:
+        await say(ctx, "Mention a user.", title="â Missing User")
+        return None
+    try:
+        return await commands.MemberConverter().convert(ctx, tokens[0])
+    except commands.BadArgument:
+        await say(ctx, f"I couldn't find `{tokens[0].replace('`', '')[:40]}`.", title="â Unknown User")
+        return None
+
+
+@bot.command(name="tree")
+@commands.guild_only()
+@commands.cooldown(1, 8, commands.BucketType.user)
+async def tree(ctx, *, who: str = None):
+    """,tree [@user] -> the family tree picture (parents, partner, children)"""
+    target = ctx.author
+    if who and who.split():
+        try:
+            target = await commands.MemberConverter().convert(ctx, who.split()[0])
+        except commands.BadArgument:
+            ctx.command.reset_cooldown(ctx)
+            return await say(ctx, f"I couldn't find `{who.split()[0].replace('`', '')[:40]}`.", title="â Unknown User")
+    gid = ctx.guild.id
+    title = f"ð³ {target.display_name}'s Family Tree"
+    if not (get_parents(gid, target.id) or get_partner(gid, target.id) or get_children(gid, target.id)):
+        ctx.command.reset_cooldown(ctx)
+        return await say(ctx, "No family yet. Try `,marry @user` or `,adopt @user`.", title=title)
+    async with ctx.typing():
+        data = await build_tree_card(ctx.guild, target)
+    if data is None:
+        return await say(ctx, tree_text(gid, target.id)[:4000], title=title)
+    embed = emb(title=title)
+    embed.set_image(url="attachment://tree.png")
+    await ctx.send(embed=embed, file=discord.File(io.BytesIO(data), filename="tree.png"))
+
+
+@bot.command(name="marry")
+@commands.guild_only()
+@commands.cooldown(1, 10, commands.BucketType.user)
+async def marry(ctx, *, who: str = None):
+    """,marry @user -> propose to someone (they have to accept)"""
+    gid, me = ctx.guild.id, ctx.author
+    target = await pick_member(ctx, who)
+    problem = None
+    if target is None:
+        return ctx.command.reset_cooldown(ctx)
+    if target.bot:
+        problem = "You can't marry a bot."
+    else:
+        problem = marry_problem(gid, me.id, target.id)
+    key = (gid, "marry", me.id)
+    if problem is None and key in pending:
+        problem = "You already have a proposal waiting."
+    if problem:
+        ctx.command.reset_cooldown(ctx)
+        return await say(ctx, problem, title="ð Can't Marry")
+
+    def on_yes():
+        issue = marry_problem(gid, me.id, target.id)
+        if issue:
+            return emb(issue, title="ð can't marry")
+        do_marry(gid, me.id, target.id)
+        return emb(f"{me.mention} and {target.mention} are now married. ð", title="ð Married")
+
+    embed = emb(f"{target.mention}, **{me.display_name}** wants to marry you. Do you accept?", title="ð Marriage Proposal")
+    embed.set_thumbnail(url=me.display_avatar.url)
+    view = ConfirmView([target.id], [target.id, me.id], on_yes, key=key,
+                       cancel_embed=emb(f"{target.mention} said no.", title="ð declined"))
+    await send_confirm(ctx, embed, view, content=target.mention)
+
+
+@bot.command(name="adopt")
+@commands.guild_only()
+@commands.cooldown(1, 10, commands.BucketType.user)
+async def adopt(ctx, *, who: str = None):
+    """,adopt @user -> adopt someone as your child (they have to accept)"""
+    gid, me = ctx.guild.id, ctx.author
+    target = await pick_member(ctx, who)
+    if target is None:
+        return ctx.command.reset_cooldown(ctx)
+    if target.bot:
+        problem = "You can't adopt a bot."
+    else:
+        problem = adopt_problem(gid, me.id, target.id)
+    key = (gid, "adopt", me.id)
+    if problem is None and key in pending:
+        problem = "You already have an adoption request waiting."
+    if problem:
+        ctx.command.reset_cooldown(ctx)
+        return await say(ctx, problem, title="ðª Can't Adopt")
+
+    def on_yes():
+        issue = adopt_problem(gid, me.id, target.id)
+        if issue:
+            return emb(issue, title="ðª can't adopt")
+        add_parents(gid, me.id, target.id)
+        return emb(f"{me.mention} adopted {target.mention}. ðª", title="ðª Adopted")
+
+    embed = emb(f"{target.mention}, **{me.display_name}** wants to adopt you. Do you accept?", title="ðª Adoption Request")
+    embed.set_thumbnail(url=me.display_avatar.url)
+    view = ConfirmView([target.id], [target.id, me.id], on_yes, key=key,
+                       cancel_embed=emb(f"{target.mention} said no.", title="ð declined"))
+    await send_confirm(ctx, embed, view, content=target.mention)
+
+
+@bot.command(name="divorce")
+@commands.guild_only()
+@commands.cooldown(1, 5, commands.BucketType.user)
+async def divorce(ctx):
+    """,divorce -> end your marriage (asks you to confirm first)"""
+    gid, me = ctx.guild.id, ctx.author
+    partner = get_partner(gid, me.id)
+    key = (gid, "divorce", me.id)
+    if partner is None:
+        ctx.command.reset_cooldown(ctx)
+        return await say(ctx, "You're not married.", title="ð Not Married")
+    if key in pending:
+        return
+
+    def on_yes():
+        ex = end_marriage(gid, me.id)
+        if ex is None:
+            return emb("you're not married anymore.", title="ð not married")
+        return emb(f"{me.mention} and <@{ex}> are no longer married.", title="ð Divorced")
+
+    embed = emb(f"Divorce <@{partner}>? **This cannot be undone.**", title="ð Divorce Confirmation")
+    embed.set_thumbnail(url=me.display_avatar.url)
+    await send_confirm(ctx, embed, ConfirmView([me.id], [me.id], on_yes, key=key))
+
+
+@bot.command(name="flee")
+@commands.guild_only()
+@commands.cooldown(1, 5, commands.BucketType.user)
+async def flee(ctx):
+    """,flee -> run away from your parents (asks you to confirm first)"""
+    gid, me = ctx.guild.id, ctx.author
+    key = (gid, "flee", me.id)
+    if not get_parents(gid, me.id):
+        ctx.command.reset_cooldown(ctx)
+        return await say(ctx, "You don't have any parents to flee from.", title="ð No Family")
+    if key in pending:
+        return
+
+    def on_yes():
+        if not leave_parents(gid, me.id):
+            return emb("you have no parents anymore.", title="ð no family")
+        return emb(f"{me.mention} fled from their family and has no parents now.", title="ð Fled")
+
+    embed = emb("Flee from your family? You'll lose all your parents.", title="ð Flee Confirmation")
+    embed.set_thumbnail(url=me.display_avatar.url)
+    await send_confirm(ctx, embed, ConfirmView([me.id], [me.id], on_yes, key=key))
+
+
+async def force_family(ctx, kind, tokens):
+    """Owner only: ,force marry @a [@b] / ,force adopt @parent [@child] -> no asking, it just happens."""
+    members = []
+    for t in tokens:
+        try:
+            members.append(await commands.MemberConverter().convert(ctx, t))
+        except commands.BadArgument:
+            return await say(ctx, f"i couldn't find `{t.replace('`', '')[:40]}`.")
+    if not members or len(members) > 2:
+        usage = ("`,force marry @user` (you + them) or `,force marry @user1 @user2`\n"
+                 "they get married right away, without being asked. an old marriage of either one is ended."
+                 if kind == "marry" else
+                 "`,force adopt @user` (you adopt them) or `,force adopt @parent @child`\n"
+                 "it happens right away, without being asked. if the child already has 2 parents, the oldest one is replaced.")
+        return await say(ctx, usage, title=f"ð¤ force {kind}")
+    a, b = (ctx.author, members[0]) if len(members) == 1 else (members[0], members[1])
+    if a.bot or b.bot:
+        return await say(ctx, "bots can't have a family.")
+    gid = ctx.guild.id
+
+    if kind == "marry":
+        if a.id == b.id:
+            return await say(ctx, "you can't marry someone with themselves.")
+        if get_partner(gid, a.id) == b.id:
+            return await say(ctx, f"{a.mention} and {b.mention} are already married.")
+        end_marriage(gid, a.id)
+        end_marriage(gid, b.id)
+        do_marry(gid, a.id, b.id)
+        embed = emb(f"{a.mention} and {b.mention} are now married. ð", title="ð Married")
+    else:   # a adopts b
+        problem = adopt_problem(gid, a.id, b.id, ignore_cap=True)
+        if problem:
+            return await say(ctx, problem, title="ðª can't adopt")
+        add_parents(gid, a.id, b.id, force=True)
+        embed = emb(f"{a.mention} adopted {b.mention}. ðª", title="ðª Adopted")
+    try:
+        await ctx.message.delete()   # like the other forces: no trace of the command itself
+    except Exception:
+        pass
+    await ctx.send(embed=embed)
+
+
 # ====================== owner tools: force / whitelist / badwords ======================
 async def do_forcematch(ctx, tokens):
     """One-off match between chosen people (looks like a normal match; the percent is random 70-99 unless you type one)."""
@@ -1954,10 +2524,13 @@ async def quiet_reply(ctx, text):
 @is_bot_owner()
 @commands.guild_only()
 async def force(ctx, name: str, *, rest: str = ""):
-    """Owner only: ,force randi @user | ,force findmatch @user @partner [percent] | ,force pp @user -> stays on until removed"""
+    """Owner only: ,force randi @user | ,force findmatch @user @partner [percent] | ,force pp @user -> stays on until removed. ,force marry @a [@b] | ,force adopt @parent [@child] -> happens right away"""
     name = name.lower().lstrip(PREFIX)
     tokens = rest.split()
     gid = ctx.guild.id
+
+    if name in ("marry", "adopt"):
+        return await force_family(ctx, name, tokens)
 
     if name in FORCE_MATCH_NAMES:
         members, pct = [], None
@@ -2228,10 +2801,21 @@ async def backup_setup(ctx):
                                   f"channel called **#{BACKUP_CHANNEL_NAME}** yourself and run this again.", title="ð¯ï¸ backup")
     backup_state["channel_id"] = channel.id
     try:
-        await do_backup(force=True)
+        ready = await restore_if_needed(channel)   # an older backup in this channel is loaded first, never overwritten
+    except Exception:
+        traceback.print_exc()
+        ready = False
+    if not ready:
+        return await say(ctx, f"i found {channel.mention} but couldn't check it for an older backup right now. "
+                              "nothing was overwritten. try `,backup setup` again in a minute.", title="ð¯ï¸ backup")
+    try:
+        saved = await do_backup(force=True)
     except discord.HTTPException as exc:
         return await say(ctx, f"the channel is {channel.mention} but i can't post there: {exc}\n"
                               "i need view channel, send messages, attach files and read message history.", title="ð¯ï¸ backup")
+    if not saved:
+        return await say(ctx, f"the channel is {channel.mention} but the first backup didn't go through. {backup_state['note']}",
+                         title="ð¯ï¸ backup")
     await say(ctx, f"backups go to {channel.mention} (private). the first one is saved. "
                    "from now on everything is saved automatically.", title="ð¯ï¸ backup")
 
@@ -2244,10 +2828,12 @@ async def backup_now(ctx):
     if not backup_state["channel_id"]:
         return await say(ctx, "no backup channel yet. run `,backup setup`.", title="ð¯ï¸ backup")
     try:
-        await do_backup(force=True)
+        saved = await do_backup(force=True)
     except discord.HTTPException as exc:
         return await say(ctx, f"backup failed: {exc}\nthe bot needs view channel, send messages, attach files "
                               "and read message history in the backup channel.", title="ð¯ï¸ backup")
+    if not saved:
+        return await say(ctx, f"the backup didn't go through yet: {backup_state['note']}", title="ð¯ï¸ backup")
     await say(ctx, "backup saved.", title="ð¯ï¸ backup")
 
 
@@ -2295,190 +2881,9 @@ async def backup_restore(ctx, confirm: str = None):
         data = await att.read()
         if restore_from_bytes(data):
             backup_state["last_changes"] = db.total_changes
+            backup_state["settled"] = True   # the owner chose this data on purpose
             return await say(ctx, f"restored the backup from <t:{int(msg.created_at.timestamp())}:f>.", title="ð¯ï¸ backup")
     await say(ctx, "i couldn't find a backup that isn't damaged.", title="ð¯ï¸ backup")
-
-
-
-# ====================== family commands ======================
-def family_spouse(gid, uid):
-    row = db.execute("SELECT spouse_id FROM marriages WHERE guild_id=? AND user_id=?", (gid, uid)).fetchone()
-    return row[0] if row else None
-
-
-def family_parents(gid, uid):
-    return [r[0] for r in db.execute(
-        "SELECT parent_id FROM family_parents WHERE guild_id=? AND child_id=? ORDER BY parent_id",
-        (gid, uid),
-    ).fetchall()]
-
-
-def family_children(gid, uid):
-    return [r[0] for r in db.execute(
-        "SELECT child_id FROM family_parents WHERE guild_id=? AND parent_id=? ORDER BY child_id",
-        (gid, uid),
-    ).fetchall()]
-
-
-def family_name(guild, uid):
-    member = guild.get_member(uid)
-    return member.display_name if member else f"user {uid}"
-
-
-class FamilyConfirm(discord.ui.View):
-    def __init__(self, author_id, action, target_id=None):
-        super().__init__(timeout=60)
-        self.author_id = author_id
-        self.action = action
-        self.target_id = target_id
-        self.message = None
-
-    async def interaction_check(self, interaction):
-        if interaction.user.id != self.author_id:
-            await interaction.response.send_message("this confirmation isn't yours.", ephemeral=True)
-            return False
-        return True
-
-    @discord.ui.button(label="yes", style=discord.ButtonStyle.success, emoji="â")
-    async def confirm(self, interaction, button):
-        gid, uid = interaction.guild_id, interaction.user.id
-        if self.action == "divorce":
-            spouse = family_spouse(gid, uid)
-            if spouse is None:
-                text = "you're not married anymore."
-            else:
-                with db:
-                    db.execute("DELETE FROM marriages WHERE guild_id=? AND user_id IN (?, ?)",
-                               (gid, uid, spouse))
-                text = "the marriage has ended. you're both single now."
-        else:
-            parents = family_parents(gid, uid)
-            if not parents:
-                text = "you don't have any parents to leave."
-            else:
-                with db:
-                    db.execute("DELETE FROM family_parents WHERE guild_id=? AND child_id=?",
-                               (gid, uid))
-                text = "you left your family. your parent links have been removed."
-        for item in self.children:
-            item.disabled = True
-        await interaction.response.edit_message(embed=emb(text, title="ð¤ family"), view=self)
-
-    @discord.ui.button(label="no", style=discord.ButtonStyle.danger, emoji="â")
-    async def cancel(self, interaction, button):
-        for item in self.children:
-            item.disabled = True
-        await interaction.response.edit_message(embed=emb("action cancelled.", title="ð¤ family"), view=self)
-
-    async def on_timeout(self):
-        for item in self.children:
-            item.disabled = True
-        if self.message:
-            try:
-                await self.message.edit(view=self)
-            except discord.HTTPException:
-                pass
-
-
-@bot.command(name="tree", aliases=["family"])
-@commands.guild_only()
-async def tree(ctx, member: discord.Member = None):
-    """,tree [@user] -> show a user's family"""
-    member = member or ctx.author
-    gid, uid = ctx.guild.id, member.id
-    spouse = family_spouse(gid, uid)
-    parents = family_parents(gid, uid)
-    children = family_children(gid, uid)
-
-    lines = [f"**{member.display_name}**"]
-    if spouse:
-        lines.append(f"ð married to **{family_name(ctx.guild, spouse)}**")
-    else:
-        lines.append("ð single")
-    lines.append("ðª parents: " + (", ".join(f"**{family_name(ctx.guild, p)}**" for p in parents) if parents else "none"))
-    lines.append("ð§ children: " + (", ".join(f"**{family_name(ctx.guild, c)}**" for c in children) if children else "none"))
-    if children:
-        for child in children[:10]:
-            grand = family_children(gid, child)
-            if grand:
-                lines.append(f"  â³ {family_name(ctx.guild, child)}'s children: " +
-                             ", ".join(family_name(ctx.guild, c) for c in grand[:8]))
-    await say(ctx, "\n".join(lines), title=f"ð³ {member.display_name}'s family tree")
-
-
-@bot.command(name="adopt")
-@commands.guild_only()
-async def adopt(ctx, member: discord.Member):
-    """,adopt @user -> adopt someone as your child"""
-    if member.id == ctx.author.id:
-        return await say(ctx, "you can't adopt yourself.")
-    gid, parent, child = ctx.guild.id, ctx.author.id, member.id
-    # A descendant cannot become an ancestor: that would create a family loop.
-    descendants, frontier = set(), [child]
-    while frontier and len(descendants) < 500:
-        current = frontier.pop()
-        if current in descendants:
-            continue
-        descendants.add(current)
-        frontier.extend(family_children(gid, current))
-    if parent in descendants:
-        return await say(ctx, "that adoption would create a family loop.")
-    parents = family_parents(gid, child)
-    if parent in parents:
-        return await say(ctx, f"you're already {member.display_name}'s parent.")
-    if len(parents) >= 2:
-        return await say(ctx, f"{member.display_name} already has two parents.")
-    with db:
-        db.execute("INSERT OR IGNORE INTO family_parents VALUES (?, ?, ?)", (gid, parent, child))
-    await say(ctx, f"**{member.display_name}** is now part of your family. ð¤", title="ð§¸ adoption")
-
-
-@bot.command(name="marry")
-@commands.guild_only()
-async def marry(ctx, member: discord.Member):
-    """,marry @user -> marry someone"""
-    if member.id == ctx.author.id:
-        return await say(ctx, "you can't marry yourself.")
-    if member.bot:
-        return await say(ctx, "you can't marry a bot.")
-    gid, a, b = ctx.guild.id, ctx.author.id, member.id
-    if family_spouse(gid, a):
-        return await say(ctx, "you're already married. use `,divorce` first.")
-    if family_spouse(gid, b):
-        return await say(ctx, f"{member.display_name} is already married.")
-    with db:
-        db.execute("INSERT INTO marriages VALUES (?, ?, ?)", (gid, a, b))
-        db.execute("INSERT INTO marriages VALUES (?, ?, ?)", (gid, b, a))
-    await say(ctx, f"ð **{ctx.author.display_name}** and **{member.display_name}** are now married!", title="ð¤ marriage")
-
-
-@bot.command(name="divorce")
-@commands.guild_only()
-async def divorce(ctx):
-    """,divorce -> divorce with a confirmation"""
-    spouse = family_spouse(ctx.guild.id, ctx.author.id)
-    if spouse is None:
-        return await say(ctx, "you're not married.")
-    view = FamilyConfirm(ctx.author.id, "divorce")
-    view.message = await ctx.send(
-        embed=emb("are you sure you want to end your marriage? this cannot be undone.",
-                  title="ð divorce confirmation"),
-        view=view,
-    )
-
-
-@bot.command(name="flee")
-@commands.guild_only()
-async def flee(ctx):
-    """,flee -> leave your family with a confirmation"""
-    if not family_parents(ctx.guild.id, ctx.author.id):
-        return await say(ctx, "you don't have any parents to flee from.")
-    view = FamilyConfirm(ctx.author.id, "flee")
-    view.message = await ctx.send(
-        embed=emb("are you sure you want to leave your family? you'll lose all your parents.",
-                  title="ð flee confirmation"),
-        view=view,
-    )
 
 
 # ====================== help panels ======================
@@ -2497,18 +2902,18 @@ def public_help(gid):
             money.append(((), f"`,{name}s [@user]` Â· `,{name}lb`", f"{name} stats and leaderboard"))
     cats["currency"] = ("ð¥", money)
 
-    cats["family"] = ("ð³", [
-        (("tree", "family"), "`,tree [@user]`", "view a family tree"),
-        (("adopt",), "`,adopt @user`", "adopt someone as your child"),
-        (("marry",), "`,marry @user`", "marry someone"),
-        (("divorce",), "`,divorce`", "end your marriage with confirmation"),
-        (("flee",), "`,flee`", "leave your parents with confirmation"),
-    ])
-
     cats["match"] = ("ð¤", [
         (("findmatch",), "`,findmatch`", "males match with females, females with males (`,fm`)"),
         ((), "`,findmatch ping`", "same, and pings you both (`,fm p`)"),
         (("genderroles",), "`,genderroles`", "shows the male / female roles"),
+    ])
+
+    cats["family"] = ("ðª", [
+        (("tree",), "`,tree [@user]`", "family tree picture"),
+        (("marry",), "`,marry @user`", "propose to someone, they have to accept"),
+        (("adopt",), "`,adopt @user`", "adopt someone as your child, they have to accept"),
+        (("divorce",), "`,divorce`", "end your marriage"),
+        (("flee",), "`,flee`", "run away from your parents"),
     ])
 
     fun = [(("pp",), "`,pp [@user]`", "random pp size, 1 to 15 inches")]
@@ -2568,6 +2973,10 @@ OWNER_HELP = {
         ("command remove", "`,command remove <name>`", "delete a meter command"),
         ("alias add", "`,alias add fm p = findmatch ping`", "make a short form"),
         ("alias remove", "`,alias remove fm p`", "delete a short form"),
+    ]),
+    "family": ("ðª", [
+        ("force", "`,force marry @user [@user2]`", "marry people right away, no asking"),
+        ("force", "`,force adopt @parent [@child]`", "make someone a child right away, no asking"),
     ]),
     "moderation": ("âï¸", [
         ("badword on", "`,badword on`", "react âï¸ to bad words and slurs"),
@@ -2807,11 +3216,14 @@ async def housekeeping():
 
 @bot.event
 async def setup_hook():
-    try:
-        await restore_if_needed()   # runs before the bot sees any events
-    except Exception:
-        traceback.print_exc()
-    backup_state["last_changes"] = db.total_changes
+    for attempt in range(3):   # runs before the bot sees any events; a Discord hiccup gets a few quick retries
+        try:
+            if await restore_if_needed():
+                break
+        except Exception:
+            traceback.print_exc()
+        await asyncio.sleep(4)
+    backup_state["retry_at"] = time.time() + 20   # still not settled? the backup loop keeps trying
     housekeeping.start()
     backup_loop.start()
 
