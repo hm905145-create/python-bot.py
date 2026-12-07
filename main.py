@@ -2761,3 +2761,4 @@ if __name__ == "__main__":
         raise RuntimeError("DISCORD_TOKEN is not set")
     discord.utils.setup_logging()
     asyncio.run(_run(token.strip()))
+
