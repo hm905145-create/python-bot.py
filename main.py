@@ -266,8 +266,27 @@ def db_is_empty():
     return True
 
 
+_CUSTOM_EMOJI = re.compile(r"<a?:\w+:(\d+)>")
+
+
 def norm(emoji):
-    return emoji.replace("\ufe0f", "").strip()
+    """Comparison key. Custom emoji match by ID (name changes and animated/static
+    spelling don't matter); unicode emoji ignore the variation selectors."""
+    emoji = (emoji or "").strip()
+    m = _CUSTOM_EMOJI.fullmatch(emoji)
+    if m:
+        return "c" + m.group(1)
+    return "u" + emoji.replace("\ufe0f", "").replace("\ufe0e", "")
+
+
+def looks_like_emoji(text):
+    """True for a custom emoji (<:name:id>) or a real unicode emoji; false for plain words like ':sob:' or 'hi'."""
+    text = (text or "").strip()
+    if not text or len(text) > 64 or any(c.isspace() for c in text):
+        return False
+    if _CUSTOM_EMOJI.fullmatch(text):
+        return True
+    return not re.fullmatch(r"[A-Za-z0-9_:\-]+", text)
 
 
 def get_currencies(gid):
@@ -847,7 +866,8 @@ class LeaderboardView(BaseView):
         self.page = min(self.page, pages - 1)
 
         icon = currency_icon(gid, cur)
-        embed = discord.Embed(title=f"ð¥ {label.lower()}s leaderboard {icon}".strip(), color=BOARD_COLOR)
+        # custom emoji never render inside an embed title, so the icon goes in the description
+        embed = discord.Embed(title=f"ð¥ {label.lower()}s leaderboard", color=BOARD_COLOR)
         guild_icon = self.ctx.guild.icon.url if self.ctx.guild.icon else None
         embed.set_author(name=f"Server Total {label}s: {total}", icon_url=guild_icon)
 
@@ -862,7 +882,7 @@ class LeaderboardView(BaseView):
                 if uid == self.author_id:
                     line = f"â¡ï¸ {line} **(You)**"
                 lines.append(line)
-            embed.description = "\n".join(lines)
+            embed.description = (f"{icon}\n" if icon else "") + "\n".join(lines)
 
             mine = next(((r, a) for r, (u, a) in enumerate(rows, 1) if u == self.author_id), None)
             embed.add_field(
@@ -919,8 +939,9 @@ async def sobs(ctx, member: discord.Member = None):
 
 
 async def set_emoji(ctx, currency, emoji):
-    if len(emoji) > 64:
-        return await say(ctx, "That doesn't look like an emoji.")
+    emoji = emoji.strip()
+    if not looks_like_emoji(emoji):
+        return await say(ctx, "That doesn't look like an emoji. Use a normal emoji or a custom one from a server I'm in.")
     with db:
         db.execute(
             "INSERT INTO currencies VALUES (?, ?, ?) "
@@ -1066,8 +1087,9 @@ async def currency_add(ctx, name: str, emoji: str):
         return await say(ctx, "Names must be 2-15 letters/numbers.")
     if not name_is_free(name, ctx.guild.id):
         return await say(ctx, f"`{name}` clashes with an existing command or currency.")
-    if len(emoji) > 64:
-        return await say(ctx, "That doesn't look like an emoji.")
+    emoji = emoji.strip()
+    if not looks_like_emoji(emoji):
+        return await say(ctx, "That doesn't look like an emoji. Use a normal emoji or a custom one from a server I'm in.")
     with db:
         db.execute("INSERT INTO currencies VALUES (?, ?, ?)", (ctx.guild.id, name, emoji))
     await say(
@@ -1075,7 +1097,7 @@ async def currency_add(ctx, name: str, emoji: str):
         f"React with {emoji} on someone's message to give them 1 {name}.\n\n"
         f"Leaderboard created automatically:\n`,{name}lb` Â· `,leaderboard {name}`\n"
         f"Stats: `,{name}s [@user]`",
-        title=f"Currency created: {name} {emoji}",
+        title=f"Currency created: {name}",
     )
 
 
