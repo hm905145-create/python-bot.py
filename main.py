@@ -43,7 +43,9 @@ DEFAULT_SOB_EMOJI = os.getenv("SOB_EMOJI", "\U0001f62d")  # earns sob even befor
 # restores it on start, so redeploys no longer wipe balances / commands / settings
 BACKUP_CHANNEL_NAME = "bot-backup"
 BACKUP_FILENAME = "bot-backup.db"
-KEEP_BACKUPS = 10
+KEEP_BACKUPS = 10         # the newest backups are always kept
+BACKUP_DAYS = 2           # older than the newest ones: one backup per hour is kept and read for this many days
+BACKUP_HISTORY = 300      # how many channel messages are scanned for backups
 MIN_BACKUP_GAP = 30       # seconds between automatic backups
 AI_KEY = os.getenv("ANTHROPIC_API_KEY", "").strip()      # optional: smarter chat replies
 AI_MODEL = os.getenv("AI_MODEL", "claude-haiku-5-5").strip()
@@ -529,7 +531,7 @@ def load_marks_cache():
     badword_cache.clear()
     marks_cache.clear()
     for g, u, e in db.execute("SELECT guild_id, user_id, emoji FROM marks").fetchall():
-        marks_cache[(g, u)] = e
+        marks_cache[(g, u)] = (e or "").split()   # several emoji are stored in one column, space separated
 
 
 marks_cache = {}
@@ -580,8 +582,8 @@ async def find_backup_channel():
     return None
 
 
-async def list_backups(channel, limit=100):
-    """[(message, attachment), ...] newest first."""
+async def list_backups(channel, limit=BACKUP_HISTORY):
+    """[(message, attachment), ...] newest first (covers the last BACKUP_DAYS days)."""
     found = []
     async for msg in channel.history(limit=limit):
         if msg.author.id == bot.user.id:
@@ -684,15 +686,25 @@ async def do_backup(force=False):
     backup_state["last_changes"] = db.total_changes
     backup_state["last_ts"] = int(time.time())
 
-    kept = 0   # keep only the newest few backups
-    async for msg in channel.history(limit=100):
-        if msg.author.id == bot.user.id and any(a.filename == BACKUP_FILENAME for a in msg.attachments):
-            kept += 1
-            if kept > KEEP_BACKUPS:
-                try:
-                    await msg.delete()
-                except discord.HTTPException:
-                    pass
+    # keep the newest KEEP_BACKUPS, then one backup per hour for BACKUP_DAYS days, so a damaged
+    # latest backup can be skipped and the bot can still read back up to 2 days
+    now, kept, hours = time.time(), 0, set()
+    async for msg in channel.history(limit=BACKUP_HISTORY):
+        if msg.author.id != bot.user.id or not any(a.filename == BACKUP_FILENAME for a in msg.attachments):
+            continue
+        kept += 1
+        ts = msg.created_at.timestamp()
+        hour = int(ts // 3600)
+        if kept <= KEEP_BACKUPS:
+            hours.add(hour)
+            continue
+        if now - ts > BACKUP_DAYS * 86400 or hour in hours:
+            try:
+                await msg.delete()
+            except discord.HTTPException:
+                pass
+        else:
+            hours.add(hour)
     return True
 
 
@@ -1800,31 +1812,108 @@ async def probe_emoji(ctx, emoji):
         return False
 
 
+MAX_MARKS = 7   # emoji the bot can react with on one person's messages
+
+
+def _unicode_chunks(text):
+    """Splits text into single emoji (flags, skin tones, ZWJ sequences and keycaps stay in one piece)."""
+    chunks, i = [], 0
+    while i < len(text):
+        j = i + 1
+        if 0x1F1E6 <= ord(text[i]) <= 0x1F1FF and j < len(text) and 0x1F1E6 <= ord(text[j]) <= 0x1F1FF:
+            j += 1   # a flag is two letters
+        while j < len(text):
+            c = text[j]
+            if c in "\ufe0f\ufe0e\u20e3" or 0x1F3FB <= ord(c) <= 0x1F3FF or 0xE0020 <= ord(c) <= 0xE007F:
+                j += 1
+            elif c == "\u200d" and j + 1 < len(text):
+                j += 2
+            else:
+                break
+        chunks.append(text[i:j])
+        i = j
+    return chunks
+
+
+def split_emojis(text):
+    """The separate emoji in a message like '\U0001f600 \U0001f525<:name:123>' (spaces between them are optional)."""
+    out = []
+    for part in (text or "").split():
+        pos = 0
+        for m in _CUSTOM_EMOJI.finditer(part):
+            out.extend(_unicode_chunks(part[pos:m.start()]))
+            out.append(m.group(0))
+            pos = m.end()
+        out.extend(_unicode_chunks(part[pos:]))
+    return out
+
+
+def save_marks(gid, uid, emojis):
+    with db:
+        if emojis:
+            db.execute(
+                "INSERT INTO marks VALUES (?, ?, ?) ON CONFLICT(guild_id, user_id) DO UPDATE SET emoji=excluded.emoji",
+                (gid, uid, " ".join(emojis)),
+            )
+        else:
+            db.execute("DELETE FROM marks WHERE guild_id=? AND user_id=?", (gid, uid))
+    if emojis:
+        marks_cache[(gid, uid)] = list(emojis)
+    else:
+        marks_cache.pop((gid, uid), None)
+
+
 @bot.command(name="mark")
 @can_mark()
 @commands.guild_only()
-async def mark(ctx, member: discord.Member, emoji: str):
-    """,mark @user <emoji> -> the bot reacts to everything that user sends (Manage Roles)"""
-    if not await probe_emoji(ctx, emoji):
-        return await say(ctx, "I can't use that emoji. Try a normal emoji or one from this server.")
-    with db:
-        db.execute(
-            "INSERT INTO marks VALUES (?, ?, ?) ON CONFLICT(guild_id, user_id) DO UPDATE SET emoji=excluded.emoji",
-            (ctx.guild.id, member.id, emoji),
-        )
-    marks_cache[(ctx.guild.id, member.id)] = emoji
-    await say(ctx, f"Marked {member.mention} with {emoji}.")
+async def mark(ctx, member: discord.Member, *, emojis: str = ""):
+    """,mark @user <emoji> [more emoji] -> the bot reacts to everything that user sends, up to 7 emoji (Manage Roles)"""
+    found = split_emojis(emojis)
+    if not found:
+        return await say(ctx, "Give me at least one emoji, like `,mark @user \U0001f600 \U0001f525`.")
+    if any(not looks_like_emoji(e) for e in found):
+        return await say(ctx, "That doesn't look like an emoji. Try normal emoji or ones from this server.")
+    have = list(marks_cache.get((ctx.guild.id, member.id), []))
+    seen = {norm(e) for e in have}
+    new = []
+    for e in found:
+        if norm(e) not in seen:
+            seen.add(norm(e))
+            new.append(e)
+    if not new:
+        return await say(ctx, f"{member.mention} already has those marks.")
+    if len(have) + len(new) > MAX_MARKS:
+        room = MAX_MARKS - len(have)
+        return await say(ctx, f"{member.mention} can have {MAX_MARKS} marks at most and already has {len(have)}. "
+                              f"You can add {max(room, 0)} more (or use `,unmark @user <emoji>` first).")
+    for e in new:
+        if not await probe_emoji(ctx, e):
+            return await say(ctx, f"I can't use {e}. Try a normal emoji or one from this server.")
+    have += new
+    save_marks(ctx.guild.id, member.id, have)
+    await say(ctx, f"Marked {member.mention} with {' '.join(have)} ({len(have)}/{MAX_MARKS}).")
 
 
 @bot.command(name="unmark")
 @can_mark()
 @commands.guild_only()
-async def unmark(ctx, member: discord.Member):
-    """,unmark @user -> stop reacting to that user (Manage Roles)"""
-    with db:
-        db.execute("DELETE FROM marks WHERE guild_id=? AND user_id=?", (ctx.guild.id, member.id))
-    marks_cache.pop((ctx.guild.id, member.id), None)
-    await say(ctx, f"Unmarked {member.mention}.")
+async def unmark(ctx, member: discord.Member, *, emojis: str = ""):
+    """,unmark @user [emoji] -> remove some of their marks, or all of them if you name none (Manage Roles)"""
+    have = list(marks_cache.get((ctx.guild.id, member.id), []))
+    if not have:
+        return await say(ctx, f"{member.mention} isn't marked.")
+    drop = {norm(e) for e in split_emojis(emojis)}
+    if not drop:
+        save_marks(ctx.guild.id, member.id, [])
+        return await say(ctx, f"Unmarked {member.mention}.")
+    left = [e for e in have if norm(e) not in drop]
+    if len(left) == len(have):
+        return await say(ctx, f"{member.mention} doesn't have those marks.")
+    save_marks(ctx.guild.id, member.id, left)
+    if left:
+        await say(ctx, f"Removed those marks. {member.mention} still has {' '.join(left)}.")
+    else:
+        await say(ctx, f"Unmarked {member.mention}.")
 
 
 @bot.command(name="marks")
@@ -1832,7 +1921,7 @@ async def unmark(ctx, member: discord.Member):
 async def marks(ctx):
     """,marks -> who is currently marked"""
     rows = [(u, e) for (g, u), e in marks_cache.items() if g == ctx.guild.id]
-    text = "\n".join(f"<@{u}> {e}" for u, e in rows) or "Nobody is marked."
+    text = "\n".join(f"<@{u}> {' '.join(e)}" for u, e in rows) or "Nobody is marked."
     await say(ctx, text[:4000], title="Marked users")
 
 
@@ -1948,6 +2037,13 @@ def add_parents(gid, parent, child, force=False):
 def leave_parents(gid, uid):
     with db:
         return db.execute("DELETE FROM parents WHERE guild_id=? AND child_id=?", (gid, uid)).rowcount
+
+
+def remove_parent(gid, parent, child):
+    """Ends one parent-child link (the parent disowns the child). Returns how many links were removed."""
+    with db:
+        return db.execute("DELETE FROM parents WHERE guild_id=? AND child_id=? AND parent_id=?",
+                          (gid, child, parent)).rowcount
 
 
 def family_of(gid, uid):
@@ -2320,6 +2416,33 @@ async def flee(ctx):
     await send_confirm(ctx, embed, ConfirmView([me.id], [me.id], on_yes, key=key))
 
 
+@bot.command(name="disown")
+@commands.guild_only()
+@commands.cooldown(1, 5, commands.BucketType.user)
+async def disown(ctx, *, who: str = None):
+    """,disown @user -> disown your child (asks you to confirm first)"""
+    gid, me = ctx.guild.id, ctx.author
+    target = await pick_member(ctx, who)
+    if target is None:
+        return ctx.command.reset_cooldown(ctx)
+    key = (gid, "disown", me.id)
+    if me.id not in get_parents(gid, target.id):
+        ctx.command.reset_cooldown(ctx)
+        return await say(ctx, f"{target.mention} isn't your child.", title="\U0001f46a Not Your Child")
+    if key in pending:
+        return
+
+    def on_yes():
+        if not remove_parent(gid, me.id, target.id):
+            return emb(f"{target.mention} isn't your child anymore.", title="\U0001f6aa not your child")
+        return emb(f"{me.mention} disowned {target.mention}. \U0001f6aa", title="\U0001f6aa Disowned")
+
+    embed = emb(f"Disown {target.mention}? They won't be your child anymore. **This cannot be undone.**",
+                title="\U0001f6aa Disown Confirmation")
+    embed.set_thumbnail(url=me.display_avatar.url)
+    await send_confirm(ctx, embed, ConfirmView([me.id], [me.id], on_yes, key=key))
+
+
 async def force_family(ctx, kind, tokens):
     """Owner only: ,force marry @a [@b] / ,force adopt @parent [@child] -> no asking, it just happens."""
     members = []
@@ -2664,8 +2787,8 @@ async def announce_off(ctx):
 async def backup_group(ctx):
     """Owner only: ,backup setup|now|status|list|restore -> the automatic database backup"""
     await say(ctx, "`,backup setup` \u2014 make the private backup channel\n`,backup now` \u2014 save right now\n"
-                   "`,backup status` \u2014 is it working?\n`,backup list` \u2014 recent backups\n"
-                   "`,backup restore confirm` \u2014 load the newest backup", title="\U0001f56f\ufe0f backup")
+                   "`,backup status` \u2014 is it working?\n`,backup list` \u2014 backups from the last 2 days\n"
+                   "`,backup restore confirm [number]` \u2014 load the newest backup, or one from `,backup list`", title="\U0001f56f\ufe0f backup")
 
 
 @backup_group.command(name="setup")
@@ -2737,23 +2860,34 @@ async def backup_list(ctx):
         return await say(ctx, "no backup channel yet. run `,backup setup`.", title="\U0001f56f\ufe0f backup")
     channel = bot.get_channel(backup_state["channel_id"]) or await bot.fetch_channel(backup_state["channel_id"])
     backups = await list_backups(channel)
-    lines = [f"`{i}.` <t:{int(m.created_at.timestamp())}:f> \u00b7 {a.size / 1024:.1f} kb" for i, (m, a) in enumerate(backups[:10], 1)]
-    await say(ctx, "\n".join(lines) or "no backups yet.", title="\U0001f56f\ufe0f backups")
+    lines = [f"`{i}.` <t:{int(m.created_at.timestamp())}:f> \u00b7 {a.size / 1024:.1f} kb" for i, (m, a) in enumerate(backups[:40], 1)]
+    text = "\n".join(lines) or "no backups yet."
+    if lines:
+        text = f"the last {BACKUP_DAYS} days (newest first)\n" + text
+    await say(ctx, text[:4000], title="\U0001f56f\ufe0f backups")
 
 
 @backup_group.command(name="restore")
 @strict_owner()
 @commands.guild_only()
-async def backup_restore(ctx, confirm: str = None):
-    """Owner only: ,backup restore confirm -> replace everything with the newest good backup"""
+async def backup_restore(ctx, confirm: str = None, number: int = None):
+    """Owner only: ,backup restore confirm [number] -> replace everything with the newest good backup (or number N from ,backup list)"""
     if (confirm or "").lower() != "confirm":
         return await say(ctx, "this replaces everything the bot knows right now with the newest backup.\n"
                               "run `,backup restore confirm` if you're sure.", title="\U0001f56f\ufe0f backup")
     if not backup_state["channel_id"]:
         return await say(ctx, "no backup channel yet. run `,backup setup`.", title="\U0001f56f\ufe0f backup")
     channel = bot.get_channel(backup_state["channel_id"]) or await bot.fetch_channel(backup_state["channel_id"])
-    for msg, att in await list_backups(channel):
-        data = await att.read()
+    backups = await list_backups(channel)
+    if number is not None:
+        if not 1 <= number <= len(backups):
+            return await say(ctx, f"there is no backup number {number}. see `,backup list`.", title="\U0001f56f\ufe0f backup")
+        backups = backups[number - 1:number]
+    for msg, att in backups:
+        try:
+            data = await att.read()
+        except discord.HTTPException:
+            continue
         if restore_from_bytes(data):
             backup_state["last_changes"] = db.total_changes
             return await say(ctx, f"restored the backup from <t:{int(msg.created_at.timestamp())}:f>.", title="\U0001f56f\ufe0f backup")
@@ -2788,6 +2922,7 @@ def public_help(gid):
         (("adopt",), "`,adopt @user`", "adopt someone as your child, they have to accept"),
         (("divorce",), "`,divorce`", "end your marriage"),
         (("flee",), "`,flee`", "run away from your parents"),
+        (("disown",), "`,disown @user`", "disown your child"),
     ])
 
     fun = [(("pp",), "`,pp [@user]`", "random pp size, 1 to 15 inches")]
@@ -2796,8 +2931,8 @@ def public_help(gid):
     cats["fun"] = ("\U0001f577\ufe0f", fun)
 
     cats["marking"] = ("\U0001f4cc", [
-        (("mark",), "`,mark @user <emoji>`", "the bot reacts to their messages (needs manage roles)"),
-        (("unmark",), "`,unmark @user`", "stop marking someone"),
+        (("mark",), "`,mark @user <emoji> [more]`", "the bot reacts to their messages, up to 7 emoji (needs manage roles)"),
+        (("unmark",), "`,unmark @user [emoji]`", "remove some of their marks, or all of them"),
         (("marks",), "`,marks`", "who is marked"),
     ])
 
@@ -3216,11 +3351,15 @@ async def run_dynamic(ctx):
         await send_stats(ctx, await parse_member(ctx), currency)
 
 
-async def mark_message(message, emoji):
-    try:
-        await message.add_reaction(emoji)
-    except discord.HTTPException:
-        pass
+async def mark_message(message, emojis):
+    """React with one emoji, or with several one after the other (so they keep their order)."""
+    for emoji in ([emojis] if isinstance(emojis, str) else emojis):
+        try:
+            await message.add_reaction(emoji)
+        except (discord.Forbidden, discord.NotFound):
+            return   # can't react here / the message is gone
+        except discord.HTTPException:
+            continue
 
 
 @bot.event
@@ -3236,9 +3375,9 @@ async def on_message(message: discord.Message):
                 and contains_bad_word(message.guild.id, message.content)):
             spawn(mark_message(message, BAD_REACTION))
 
-        emoji = marks_cache.get((message.guild.id, message.author.id))
-        if emoji:
-            spawn(mark_message(message, emoji))
+        marked = marks_cache.get((message.guild.id, message.author.id))
+        if marked:
+            spawn(mark_message(message, list(marked)))
 
         content = message.content
         if content.startswith(PREFIX):
