@@ -1985,12 +1985,19 @@ def adopt_problem(gid, parent, child, ignore_cap=False):
         return "You can't adopt yourself."
     if parent in get_parents(gid, child):
         return f"<@{child}> is already <@{parent}>'s child."
-    if get_partner(gid, parent) == child:
+    partner = get_partner(gid, parent)
+    if partner == child:
         return f"<@{parent}> can't adopt their own partner."
     if is_ancestor(gid, child, parent):
         return "That would make a family loop."
-    if not ignore_cap and len(get_parents(gid, child)) >= MAX_PARENTS:
-        return f"<@{child}> already has {MAX_PARENTS} parents."
+    if not ignore_cap:   # (the owner's ,force adopt skips the married and room rules)
+        if partner is None:
+            return "You need to be married to adopt. Children always get both parents."
+        if is_ancestor(gid, child, partner):
+            return "That would make a family loop."
+        have = get_parents(gid, child)
+        if len(have) + len({parent, partner} - set(have)) > MAX_PARENTS:
+            return f"<@{child}> already has parents, so there's no room for you both."
     return None
 
 
@@ -2039,11 +2046,20 @@ def leave_parents(gid, uid):
         return db.execute("DELETE FROM parents WHERE guild_id=? AND child_id=?", (gid, uid)).rowcount
 
 
-def remove_parent(gid, parent, child):
-    """Ends one parent-child link (the parent disowns the child). Returns how many links were removed."""
+def disown_child(gid, parent, child):
+    """The parent AND their partner (if they're also a parent of the child) disown the child, so a child
+    never ends up with just one half of a couple. Returns the ids that were removed."""
+    ids = [parent]
+    partner = get_partner(gid, parent)
+    if partner and partner in get_parents(gid, child):
+        ids.append(partner)
+    removed = []
     with db:
-        return db.execute("DELETE FROM parents WHERE guild_id=? AND child_id=? AND parent_id=?",
-                          (gid, child, parent)).rowcount
+        for pid in ids:
+            if db.execute("DELETE FROM parents WHERE guild_id=? AND child_id=? AND parent_id=?",
+                          (gid, child, pid)).rowcount:
+                removed.append(pid)
+    return removed
 
 
 def family_of(gid, uid):
@@ -2273,11 +2289,40 @@ async def pick_member(ctx, text):
         return None
 
 
+async def tree_reset_all(ctx):
+    """Owner only: ,tree reset all -> removes every marriage and parent link in this server (asks first)."""
+    gid, me = ctx.guild.id, ctx.author
+    ctx.command.reset_cooldown(ctx)
+    if me.id != OWNER_ID and not is_whitelisted(gid, me.id, "tree reset"):
+        return await say(ctx, "Owner only.", title="\U0001f333 Tree Reset")
+    key = (gid, "treereset", me.id)
+    if key in pending:
+        return
+    marriages = db.execute("SELECT COUNT(*) FROM marriages WHERE guild_id=?", (gid,)).fetchone()[0]
+    links = db.execute("SELECT COUNT(*) FROM parents WHERE guild_id=?", (gid,)).fetchone()[0]
+    if not marriages and not links:
+        return await say(ctx, "There are no family trees to reset.", title="\U0001f333 Tree Reset")
+
+    def on_yes():
+        with db:
+            db.execute("DELETE FROM marriages WHERE guild_id=?", (gid,))
+            db.execute("DELETE FROM parents WHERE guild_id=?", (gid,))
+        return emb(f"every family tree in this server is gone ({marriages} marriage{'s' if marriages != 1 else ''}, "
+                   f"{links} parent link{'s' if links != 1 else ''}).", title="\U0001f333 Trees Reset")
+
+    embed = emb(f"Reset **all** family trees in this server? That removes {marriages} marriage{'s' if marriages != 1 else ''} "
+                f"and {links} parent link{'s' if links != 1 else ''}. **This cannot be undone.**",
+                title="\U0001f333 Reset All Trees")
+    await send_confirm(ctx, embed, ConfirmView([me.id], [me.id], on_yes, key=key))
+
+
 @bot.command(name="tree")
 @commands.guild_only()
 @commands.cooldown(1, 8, commands.BucketType.user)
 async def tree(ctx, *, who: str = None):
-    """,tree [@user] -> the family tree picture (parents, partner, children)"""
+    """,tree [@user] -> the family tree picture (parents, partner, children). Owner: ,tree reset all -> wipe every family tree"""
+    if who and [t.lower() for t in who.split()] == ["reset", "all"]:
+        return await tree_reset_all(ctx)
     target = ctx.author
     if who and who.split():
         try:
@@ -2433,11 +2478,13 @@ async def disown(ctx, *, who: str = None):
         return
 
     def on_yes():
-        if not remove_parent(gid, me.id, target.id):
+        gone = disown_child(gid, me.id, target.id)
+        if not gone:
             return emb(f"{target.mention} isn't your child anymore.", title="\U0001f6aa not your child")
-        return emb(f"{me.mention} disowned {target.mention}. \U0001f6aa", title="\U0001f6aa Disowned")
+        who = " and ".join(f"<@{p}>" for p in gone)
+        return emb(f"{who} disowned {target.mention}. \U0001f6aa", title="\U0001f6aa Disowned")
 
-    embed = emb(f"Disown {target.mention}? They won't be your child anymore. **This cannot be undone.**",
+    embed = emb(f"Disown {target.mention}? They won't be your child anymore, and your partner (if they're also a parent) disowns them too. **This cannot be undone.**",
                 title="\U0001f6aa Disown Confirmation")
     embed.set_thumbnail(url=me.display_avatar.url)
     await send_confirm(ctx, embed, ConfirmView([me.id], [me.id], on_yes, key=key))
@@ -2919,10 +2966,10 @@ def public_help(gid):
     cats["family"] = ("\U0001f46a", [
         (("tree",), "`,tree [@user]`", "family tree picture"),
         (("marry",), "`,marry @user`", "propose to someone, they have to accept"),
-        (("adopt",), "`,adopt @user`", "adopt someone as your child, they have to accept"),
+        (("adopt",), "`,adopt @user`", "adopt someone as your child (married only), they have to accept"),
         (("divorce",), "`,divorce`", "end your marriage"),
         (("flee",), "`,flee`", "run away from your parents"),
-        (("disown",), "`,disown @user`", "disown your child"),
+        (("disown",), "`,disown @user`", "disown your child (your partner disowns them too)"),
     ])
 
     fun = [(("pp",), "`,pp [@user]`", "random pp size, 1 to 15 inches")]
@@ -2987,6 +3034,7 @@ OWNER_HELP = {
     "family": ("\U0001f46a", [
         ("force", "`,force marry @user [@user2]`", "marry people right away, no asking"),
         ("force", "`,force adopt @parent [@child]`", "make someone a child right away, no asking"),
+        ("tree reset", "`,tree reset all`", "wipe every family tree in this server (asks first)"),
     ]),
     "moderation": ("\u2049\ufe0f", [
         ("badword on", "`,badword on`", "react \u2049\ufe0f to bad words and slurs"),
