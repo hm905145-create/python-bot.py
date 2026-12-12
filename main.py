@@ -1103,6 +1103,42 @@ async def sob_remove(ctx, member: discord.Member, amount: int = None):
     await take_currency(ctx, DEFAULT_CURRENCY, member, amount)
 
 
+@sob.group(name="reset", invoke_without_command=True)
+@is_bot_owner()
+@commands.guild_only()
+async def sob_reset(ctx):
+    """Owner only: ,sob reset all -> set everyone's sob back to 0 in this server"""
+    await say(ctx, "`,sob reset all` sets everyone's sob in this server back to 0 (it asks first).", title="\U0001f62d sob reset")
+
+
+@sob_reset.command(name="all")
+@is_bot_owner()
+@commands.guild_only()
+async def sob_reset_all(ctx):
+    """Owner only: ,sob reset all -> wipes every sob balance and the sob leaderboard in this server (asks first)"""
+    gid, me = ctx.guild.id, ctx.author
+    key = (gid, "sobreset", me.id)
+    if key in pending:
+        return
+    people, total = db.execute(
+        "SELECT COUNT(*), COALESCE(SUM(amount), 0) FROM wallets WHERE guild_id=? AND currency=? AND amount > 0",
+        (gid, DEFAULT_CURRENCY)).fetchone()
+    if not people:
+        return await say(ctx, "nobody has any sob to reset.", title="\U0001f62d sob reset")
+
+    def on_yes():
+        with db:
+            db.execute("DELETE FROM wallets WHERE guild_id=? AND currency=?", (gid, DEFAULT_CURRENCY))
+            db.execute("DELETE FROM earn_log WHERE guild_id=? AND currency=?", (gid, DEFAULT_CURRENCY))
+        return emb(f"everyone's sob is back to 0 ({people} {'person' if people == 1 else 'people'}, **{total}** sob wiped).",
+                   title="\U0001f62d sob reset")
+
+    embed = emb(f"reset **everyone's** sob in this server? that wipes **{total}** sob from {people} "
+                f"{'person' if people == 1 else 'people'} and clears the sob leaderboard. **this cannot be undone.**",
+                title="\U0001f62d reset all sob")
+    await send_confirm(ctx, embed, ConfirmView([me.id], [me.id], on_yes, key=key))
+
+
 def name_is_free(name, gid):
     """True if `name` (and the commands a currency would create) clash with nothing."""
     for n in (name, name + "s", name + "lb"):
@@ -2680,6 +2716,106 @@ async def force_list(ctx):
     await ctx.send(embed=emb("\n".join(lines) or "no active forces.", title="\U0001f5a4 forces"), delete_after=30)
 
 
+# ====================== per-server owners (,add owner) ======================
+# An added owner gets the "*" whitelist entry: every owner command, in THIS server only.
+# ,add owner / ,remove owner / ,owners / ,whitelist / ,backup stay with the real bot owner.
+def parse_uid(text):
+    digits = re.sub(r"[<@!>\s]", "", text or "")
+    return int(digits) if digits.isdigit() and 15 <= len(digits) <= 20 else None
+
+
+async def ask_for_uid(ctx):
+    """Asks for a user ID (or @mention) and waits for the owner's answer. None if cancelled or timed out."""
+    await say(ctx, "send the user id of the person (or @ them). say `cancel` to stop.", title="\U0001f5dd\ufe0f add owner")
+
+    def check(m):
+        return m.author.id == ctx.author.id and m.channel.id == ctx.channel.id
+
+    for _ in range(3):
+        try:
+            reply = await bot.wait_for("message", check=check, timeout=60)
+        except asyncio.TimeoutError:
+            await say(ctx, "no answer, so nothing was added.", title="\U0001f5dd\ufe0f add owner")
+            return None
+        if reply.content.strip().lower() == "cancel":
+            await say(ctx, "cancelled.", title="\U0001f5dd\ufe0f add owner")
+            return None
+        uid = parse_uid(reply.content)
+        if uid:
+            return uid
+        await say(ctx, "that doesn't look like a user id. send just the number, or `cancel`.", title="\U0001f5dd\ufe0f add owner")
+    return None
+
+
+@bot.group(name="add", invoke_without_command=True)
+@strict_owner()
+@commands.guild_only()
+async def add_group(ctx):
+    """Owner only: ,add owner [user id]"""
+    await say(ctx, "`,add owner` \u2014 give someone every owner command in this server", title="\U0001f5dd\ufe0f add")
+
+
+@add_group.command(name="owner")
+@strict_owner()
+@commands.guild_only()
+async def add_owner(ctx, user_id: str = None):
+    """Owner only: ,add owner [user id] -> they can use every owner command, in this server only"""
+    uid = parse_uid(user_id) if user_id else await ask_for_uid(ctx)
+    if uid is None:
+        if user_id:
+            await say(ctx, "that doesn't look like a user id. use `,add owner` and i'll ask for it.", title="\U0001f5dd\ufe0f add owner")
+        return
+    if uid == OWNER_ID:
+        return await say(ctx, "you're already the owner.", title="\U0001f5dd\ufe0f add owner")
+    try:
+        member = await ctx.guild.fetch_member(uid)
+    except discord.NotFound:
+        return await say(ctx, "i can't find that person in this server. check the id and make sure they've joined.",
+                         title="\U0001f5dd\ufe0f add owner")
+    except discord.HTTPException:
+        return await say(ctx, "couldn't look that person up right now, try again.", title="\U0001f5dd\ufe0f add owner")
+    if member.bot:
+        return await say(ctx, "bots can't be owners.", title="\U0001f5dd\ufe0f add owner")
+    if is_whitelisted(ctx.guild.id, uid, "*"):
+        return await say(ctx, f"{member.mention} is already an owner here.", title="\U0001f5dd\ufe0f add owner")
+    with db:
+        db.execute("INSERT OR IGNORE INTO whitelist VALUES (?, ?, ?)", (ctx.guild.id, uid, "*"))
+    await say(ctx, f"{member.mention} can now use every owner command **in this server only**.\n"
+                   "they can't add owners, use `,whitelist`, or touch `,backup`.", title="\U0001f5dd\ufe0f new owner")
+
+
+@bot.group(name="remove", invoke_without_command=True)
+@strict_owner()
+@commands.guild_only()
+async def remove_group(ctx):
+    """Owner only: ,remove owner <user id>"""
+    await say(ctx, "`,remove owner <user id>` \u2014 take their owner access away in this server", title="\U0001f5dd\ufe0f remove")
+
+
+@remove_group.command(name="owner")
+@strict_owner()
+@commands.guild_only()
+async def remove_owner(ctx, user_id: str = None):
+    """Owner only: ,remove owner <user id> -> takes away the access ,add owner gave"""
+    uid = parse_uid(user_id) if user_id else None
+    if uid is None:
+        return await say(ctx, "use `,remove owner <user id>`. `,owners` shows who has access.", title="\U0001f5dd\ufe0f remove owner")
+    with db:
+        cur = db.execute("DELETE FROM whitelist WHERE guild_id=? AND user_id=? AND command='*'", (ctx.guild.id, uid))
+    await say(ctx, f"<@{uid}> isn't an owner here anymore." if cur.rowcount else f"<@{uid}> wasn't an owner here.",
+              title="\U0001f5dd\ufe0f remove owner")
+
+
+@bot.command(name="owners")
+@strict_owner()
+@commands.guild_only()
+async def owners_command(ctx):
+    """Owner only: ,owners -> who has every owner command in this server"""
+    rows = db.execute("SELECT user_id FROM whitelist WHERE guild_id=? AND command='*'", (ctx.guild.id,)).fetchall()
+    text = "\n".join(f"<@{u}> (`{u}`)" for (u,) in rows) or "nobody besides you."
+    await say(ctx, "**this server only**\n" + text, title="\U0001f5dd\ufe0f owners")
+
+
 @bot.group(name="whitelist", invoke_without_command=True)
 @strict_owner()
 @commands.guild_only()
@@ -3026,6 +3162,7 @@ OWNER_HELP = {
         ("sob set", "`,sob set <emoji>`", "the reaction that earns sob"),
         ("sob give", "`,sob give @user n`", "give sobs"),
         ("sob remove", "`,sob remove @user [n]`", "remove sobs (all if no number)"),
+        ("sob reset all", "`,sob reset all`", "set everyone's sob back to 0 (asks first)"),
         ("sob self", "`,sob self on|off`", "do reactions on your own messages count?"),
         ("sob bots", "`,sob bots on|off`", "do reactions from bots count?"),
         ("sob debug", "`,sob debug`", "why aren't sobs counting?"),
@@ -3073,6 +3210,9 @@ OWNER_HELP = {
         ("backup status", "`,backup status`", "is it working?"),
         ("backup list", "`,backup list`", "recent backups"),
         ("backup restore", "`,backup restore confirm`", "load the newest good backup"),
+        ("add owner", "`,add owner [user id]`", "give someone every owner command, this server only"),
+        ("remove owner", "`,remove owner <user id>`", "take that away"),
+        ("owners", "`,owners`", "who has owner access in this server"),
         ("whitelist", "`,whitelist @user sob give`", "let someone use one owner command (or `all`)"),
         ("whitelist remove", "`,whitelist remove @user sob give`", "take it away"),
         ("whitelist list", "`,whitelist list [@user]`", "who can use what"),
@@ -3086,7 +3226,7 @@ def owner_help_for(gid, uid):
     cats = {}
     for name, (emoji, entries) in OWNER_HELP.items():
         shown = [(u, d) for q, u, d in entries
-                 if is_owner or (not q.startswith(("whitelist", "backup")) and is_whitelisted(gid, uid, q))]
+                 if is_owner or (not q.startswith(("whitelist", "backup", "add owner", "remove owner", "owners")) and is_whitelisted(gid, uid, q))]
         if shown:
             cats[name] = (emoji, shown)
     return cats
